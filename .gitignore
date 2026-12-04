@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets
+.env
+
+# UAE law and FATF text (copyrighted / terms not confirmed): local only, never commit
+data/knowledge_base/aml_regulations_local.json
+
+# The ChromaDB index stores the law text, so it is rebuilt locally, never committed
+vector_db/
