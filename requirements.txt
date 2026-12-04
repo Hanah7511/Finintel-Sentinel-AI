@@ -5,3 +5,13 @@ sentence-transformers==5.2.2
 # FinRisk database (read-only lookups)
 SQLAlchemy==2.0.46
 pyodbc==5.3.0
+
+# Talking to FinGuard (same MCP version as FinGuard's server)
+mcp==2.3.0
+python-dotenv==1.2.4
+
+# Agents
+langgraph==1.2.25
+
+# Tests (same version as FinGuard)
+pytest==7.4.3

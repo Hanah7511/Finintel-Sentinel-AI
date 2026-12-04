@@ -1,0 +1,19 @@
+{
+  "_notice": "Alerts in FinGuard's alert contract, as FinRisk would raise them. FinRisk does not export alerts yet, so these are written by hand: the signals are copied from the payment's own row in FinRisk's table.",
+  "alerts": [
+    {
+      "alert_id": "ALT-2026-901",
+      "case_id": "CASE-2026-901",
+      "transaction_id": "TXN-1",
+      "query": "Review an inbound card payment from Singapore made from a new device.",
+      "transaction_type": "card",
+      "signals": {
+        "structuring_flag": 0,
+        "velocity_score": 0.2,
+        "new_device_flag": 1,
+        "transaction_amount": 4329.12,
+        "country": "Singapore"
+      }
+    }
+  ]
+}
