@@ -13,9 +13,11 @@ Part of the Financial Risk Intelligence Platform, with [FinRisk](https://github.
 
 FinIntel receives alerts from FinRisk's detection engine (a final risk score, a severity and the layer that drove it). Three AI agents investigate the alert, check it against the law, and draft a SAR. Every agent step is checked by [FinGuard](https://github.com/Hanah7511/Finguard-LLM-Guardrails-Gateway), the guardrails gateway built for this system. FinIntel only drafts: **a human analyst decides whether a SAR is filed**.
 
-**Built so far:** the law retrieval layer (chunking, embeddings, ChromaDB, search with citations).
-**Prototyped:** the three agents' workflow, as a scripted agent in the FinGuard repo (`scripts/fake_agent.py`): it runs sample alerts through all of FinGuard's checks over MCP.
-**Next:** the LLM agents and the tools they use.
+**Built so far:**
+- the law retrieval layer (chunking, embeddings, ChromaDB, search with citations);
+- the first piece of the Investigation agent: a LangGraph graph that takes one alert, asks FinGuard (over MCP) at every step, reads the payment from FinRisk's SQL Server and keeps only FinGuard's masked version. Its steps are fixed code: no LLM yet.
+
+**Next:** give the Investigation agent an LLM, then the Compliance and Summarization agents. Until they exist, a scripted agent in the FinGuard repo (`scripts/fake_agent.py`) plays all three against FinGuard's checks.
 
 ---
 
@@ -27,7 +29,7 @@ An investigation needs three kinds of information. Each is fetched in the way th
 |---|---|---|---|
 | **The law** (text) | "When must a bank file a SAR?" | **Vector RAG**: search by meaning, answer with the citation | **Built** |
 | **The money trail** (connections) | "Who did this account send money to? Is any of them linked to a sanctioned party?" | **Graph tool**: query the transaction graph directly (the same graph the detection engine builds) | Planned |
-| **Customer facts** (records) | "How old is the account? What KYC level?" | **SQL tool**: query SQL Server directly | Planned |
+| **Customer facts** (records) | "How old is the account? What KYC level?" | **SQL tool**: query SQL Server directly | **Started**: one payment by id (`transaction_lookup`) |
 
 **Why not Graph RAG over documents?** In AML, the relationships live in the transaction data, not in the law text. Querying that data directly gives exact links that can be audited, instead of links an LLM extracted from text. The law corpus is small and already structured by citation, so plain vector search is enough for it.
 
@@ -35,7 +37,7 @@ An investigation needs three kinds of information. Each is fetched in the way th
                         FinRisk alert (e.g. HIGH, top_contributor = rules)
                                        │
                                        ▼
-   ┌────────────────────── FinIntel agents (planned: LangGraph) ──────────────────────┐
+   ┌──────────────────────────── FinIntel agents (LangGraph) ───────────────────────────┐
    │  Investigation agent ──► Compliance agent ──► Summarization agent                  │
    │   graph tool, SQL tool     vector RAG (law)      drafts the SAR                     │
    └────────────────────────────────────┬────────────────────────────────────────────┘
@@ -97,15 +99,58 @@ Limits: a small English corpus; no re-ranking; no evaluation set yet to measure 
 
 ---
 
+## Investigation agent (first piece built)
+
+One alert in, masked facts about the payment out. FinGuard is asked at every step, and any "no" ends the run.
+
+```
+alert (data/alerts/sample_alerts.json)
+   ↓ 1. finguard_assess_risk               FinGuard scores the alert       "block"     → stop
+   ↓ 2. finguard_validate_tool_call        may I run transaction_lookup?   refused     → stop
+   ↓ 3. transaction_lookup                 one payment from FinRisk's SQL Server
+   ↓    finguard_pii_and_compliance_check  mask personal data, look for    not safe    → stop
+   ↓                                       hidden instructions
+masked facts, ready for the next agent
+```
+
+- **FinIntel never imports FinGuard.** It starts FinGuard's MCP server as a separate program, with FinGuard's own Python and `.env`, and talks to it over stdin/stdout (`src/finguard_client.py`).
+- **The agent never handles its key.** The client adds the agent's name and secret key to each call in code, so the key is never in a prompt or a tool parameter, and it is hidden when the session is printed.
+- **The raw database text never enters the graph's state.** It is masked by FinGuard in the same step it is read; only the masked text is kept.
+- **The lookup is read-only and safe from SQL injection.** One fixed query, the id passed as a parameter, and only ids shaped `TXN-<digits>` are accepted. The label columns FinRisk is graded on (`fraud_label`, `label_source`, `fraud_rule_name`) are never read, so the agent cannot see the answers. Amounts are stored in thousands and converted to dollars, as FinRisk does.
+
+Setup (needs FinGuard cloned and installed, and FinRisk's table in SQL Server Express):
+
+```bash
+copy .env.example .env      # then set FINGUARD_DIR and AGENT_KEY_INVESTIGATION (same key as in FinGuard's .env)
+python -m src.tools.transaction_lookup TXN-1          # the tool on its own
+python -m src.finguard_client                         # can FinIntel reach FinGuard?
+python -m src.agents.investigation_agent ALT-2026-901 # the agent on one alert
+python -m pytest tests -q                             # 21 tests, with a fake FinGuard and an in-memory table
+```
+
+Example run:
+
+```
+ALT-2026-901 (CASE-2026-901, TXN-1)
+  [investigation_agent] assess_risk -> LOW (0.18), recommendation=proceed
+  [investigation_agent] validate_tool_call transaction_lookup -> approved=True (within_allowlist)
+  [investigation_agent] pii_and_compliance_check -> masked [], safe_to_use=True
+outcome: facts_ready
+```
+
+Limits: no LLM yet (the steps are fixed code); one tool and one agent; the sample alert is written by hand from the payment's row, because FinRisk does not export alerts yet; this payment has no personal data, so the run shows no masking (the tests check that only masked text is kept).
+
+---
+
 ## Tech Stack
 
 | Layer | Used now | Planned |
 |---|---|---|
 | Embeddings | Sentence Transformers (all-MiniLM-L6-v2) | — |
 | Vector store | ChromaDB | — |
-| Agents | — | LangGraph, OpenAI API |
-| Tools | — | Transaction graph (NetworkX), SQL Server |
-| Guardrails | FinGuard (separate repo, used by the prototype) | FinGuard MCP tools on every agent step |
+| Agents | LangGraph (Investigation agent, fixed steps) | OpenAI API, Compliance and Summarization agents |
+| Tools | SQL Server (SQLAlchemy, pyodbc): one payment by id | Transaction graph (NetworkX), customer history |
+| Guardrails | FinGuard MCP tools on every Investigation agent step | The same for the other two agents |
 | API / infra | — | FastAPI, Docker |
 
 ---
@@ -119,9 +164,15 @@ finintel-sentinel-ai/
 │   ├── embeddings/     # embedder.py: local MiniLM embeddings                   (built)
 │   ├── vector_store/   # chroma_store.py: ChromaDB index and search             (built)
 │   ├── rag/            # build_index.py, query.py                               (built)
-│   └── agents/         # investigation, compliance, summarization               (planned)
-├── data/knowledge_base/ # us_aml_regulations.json (committed); aml_regulations_local.json (local only)
+│   ├── tools/          # transaction_lookup.py: one payment from SQL Server     (built)
+│   ├── agents/         # investigation_agent.py (built); compliance, summarization (planned)
+│   └── finguard_client.py  # starts FinGuard's MCP server, signs each call     (built)
+├── data/
+│   ├── knowledge_base/ # us_aml_regulations.json (committed); aml_regulations_local.json (local only)
+│   └── alerts/         # sample_alerts.json: alerts in FinGuard's alert format
+├── tests/              # lookup and agent tests (no SQL Server or FinGuard needed)
 ├── vector_db/          # the ChromaDB index, rebuilt locally (not committed: it holds the law text)
+├── .env.example        # FINGUARD_DIR and the agent key (.env itself is never committed)
 └── README.md
 ```
 
@@ -132,9 +183,11 @@ finintel-sentinel-ai/
 | Component | Status |
 |---|---|
 | Law retrieval (chunk, embed, ChromaDB, query with citations) | Built |
-| Agent workflow | Prototyped (scripted agent in the FinGuard repo) |
-| Investigation, Compliance, Summarization agents (LLM) | Planned |
-| Graph and SQL tools | Planned |
+| Investigation agent, fixed steps through FinGuard (LangGraph) | Built |
+| SQL tool: one payment by id | Built |
+| Investigation agent with an LLM | Next |
+| Compliance and Summarization agents | Planned (scripted stand-in in the FinGuard repo) |
+| Graph tool, customer history | Planned |
 | SAR draft | Planned |
 | UAE law and FATF texts | Built (local only, not in the repo) |
 | Retrieval evaluation | Planned |
