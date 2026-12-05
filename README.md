@@ -379,7 +379,6 @@ finintel-sentinel-ai/
 - The payment used in the example run has no personal data, so the run shows no masking. The tests check that only FinGuard's masked text is kept.
 - Law retrieval has no evaluation set yet, so its quality is shown by examples, not measured.
 - The law corpus is small and English only. UAE and FATF texts are only on a computer that has the local file.
-- This is a portfolio project. It has not been through an outside security review and is not meant for real customer data as it is.
 
 ---
 
