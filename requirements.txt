@@ -13,5 +13,8 @@ python-dotenv==1.2.4
 # Agents
 langgraph==1.2.25
 
+# Money trail (payment graph in memory)
+networkx==3.4.2
+
 # Tests (same version as FinGuard)
 pytest==7.4.3
