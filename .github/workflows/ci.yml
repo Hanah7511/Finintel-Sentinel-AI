@@ -1,0 +1,34 @@
+# On every push and pull request: run the tests, then check the law search has not got worse.
+# Needs no secrets, no FinGuard, no SQL Server: the tests use fakes, and the eval uses the public US law.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - name: Install
+        run: |
+          pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+      - name: Run tests
+        run: python -m pytest tests -q
+
+      # Only the US law is in the repo, so the UAE and FATF questions are skipped here.
+      # Fewer laws in the index can only move a US answer up, never down, so the baseline still applies.
+      - name: Build the law index (US law only)
+        run: python -m src.rag.build_index
+      - name: Retrieval eval (fails if a question that passed before now fails)
+        run: python -m evals.run_retrieval_eval
