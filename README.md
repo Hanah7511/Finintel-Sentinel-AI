@@ -19,15 +19,17 @@
 5. [Hybrid retrieval: vector, graph and SQL](#hybrid-retrieval-vector-graph-and-sql)
 6. [The three agents](#the-three-agents)
 7. [How FinGuard checks every step](#how-finguard-checks-every-step)
-8. [The SAR draft](#the-sar-draft)
-9. [Built: law retrieval](#built-law-retrieval)
-10. [Built: Investigation agent](#built-investigation-agent)
-11. [Security and data handling](#security-and-data-handling)
-12. [Getting started](#getting-started)
-13. [Project structure](#project-structure)
-14. [Tech stack](#tech-stack)
-15. [Roadmap](#roadmap)
-16. [Known limits](#known-limits)
+8. [Running the LLM reliably](#running-the-llm-reliably)
+9. [The SAR draft](#the-sar-draft)
+10. [Built: law retrieval](#built-law-retrieval)
+11. [Built: Investigation agent](#built-investigation-agent)
+12. [Built: Compliance agent](#built-compliance-agent)
+13. [Security and data handling](#security-and-data-handling)
+14. [Getting started](#getting-started)
+15. [Project structure](#project-structure)
+16. [Tech stack](#tech-stack)
+17. [Roadmap](#roadmap)
+18. [Known limits](#known-limits)
 
 ---
 
@@ -72,9 +74,12 @@ FinIntel automates the gathering and the first draft, so the analyst can spend t
 | FinGuard client: starts FinGuard's MCP server, signs every call with the agent's key | ✅ Built |
 | SQL tool: look up one payment in FinRisk's SQL Server | ✅ Built |
 | Investigation agent (LangGraph, fixed steps, every step through FinGuard) | ✅ Built |
-| Tests: 21, with a fake FinGuard and an in-memory database | ✅ Built |
-| Compliance agent: sanctions screening and law search | 🟡 Next |
-| Summarization agent: SAR draft written by an LLM, checked by FinGuard | ⬜ Planned |
+| Compliance agent: sanctions screening of every party (by token), law search for the alert's pattern | ✅ Built |
+| Law-search cache: the same law question is answered from disk; cleared when the index is rebuilt | ✅ Built |
+| One command runs both agents on an alert through one FinGuard process | ✅ Built |
+| Tests: 39, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
+| Summarization agent: SAR draft written by an LLM, checked by FinGuard | 🟡 Next |
+| Reliable LLM calls: retry with backoff, safe fallback, confidence score, cost and tokens per alert | ⬜ Planned (with the Summarization agent) |
 | Graph tool: follow the money trail through FinRisk's transaction graph | ⬜ Planned |
 | Customer history tool, and an LLM that chooses the Investigation agent's tools | ⬜ Planned |
 | Alerts exported by FinRisk, end-to-end run, evaluation, API and Docker | ⬜ Planned |
@@ -123,16 +128,16 @@ flowchart TD
     classDef built fill:#d4edda,stroke:#28a745,color:#000
     classDef next fill:#fff3cd,stroke:#ffc107,color:#000
     classDef planned fill:#e9ecef,stroke:#6c757d,color:#000
-    class I,T1,T4,DB,V,FG built
-    class C next
-    class S,T2,T3,G,R planned
+    class I,C,T1,T4,DB,V,FG built
+    class S next
+    class T2,T3,G,R planned
 ```
 
 ### How an alert moves through the system
 
 1. **FinRisk raises an alert** with its risk score, severity and signals (structuring flag, velocity, amount, country...).
 2. **Investigation agent** works out what happened: it looks up the transaction, the customer's history and the money trail. Every result is masked by FinGuard before the agent keeps it.
-3. **Compliance agent** screens every person and company against sanctions lists, and searches the law for the rules that match the pattern (for example structuring, or the cash reporting rule).
+3. **Compliance agent** screens every person and company against sanctions lists (by the token FinGuard gave them, never by name), and searches the law for the rules that match the pattern (for example structuring, or the cash reporting rule).
 4. **Summarization agent** writes the SAR draft. FinGuard checks each legal claim against the law it cites, and runs a final check on the whole report.
 5. **A human analyst** reads the draft, sees the real values that FinGuard masked (only an analyst can unmask them), and decides whether to file.
 
@@ -160,9 +165,9 @@ An investigation needs three different kinds of information. Each one is fetched
 |---|---|---|---|
 | **Job** | What happened, and who is involved | Are any parties sanctioned; which law applies | Write the SAR draft |
 | **Tools** | `transaction_lookup` ✅, `customer_history`, graph tool | `sanctions_check` (FinGuard), `rag_retrieval` (law search ✅) | `report_template` |
-| **FinGuard checks** | risk triage, tool permission, personal data masking, hidden instructions in results | sanctions screening, tool permission | grounding of every legal claim, final check |
+| **FinGuard checks** | risk triage, tool permission, personal data masking, hidden instructions in results | sanctions screening, tool permission, hidden instructions in the law text | grounding of every legal claim, final check |
 | **LLM?** | Not yet: one tool, nothing to choose. An LLM is added once it has several tools to choose between | No: fixed steps | Yes: writing the draft is language work |
-| **Status** | ✅ Built (fixed steps) | 🟡 Next | ⬜ Planned |
+| **Status** | ✅ Built (fixed steps) | ✅ Built (fixed steps) | 🟡 Next |
 
 Each agent has **its own secret key** and **its own list of allowed tools** in FinGuard's policy. An agent cannot call another agent's tools, and cannot pretend to be another agent.
 
@@ -190,6 +195,30 @@ sequenceDiagram
 ```
 
 FinGuard is a separate project with its own tests and measurements. See its [README](https://github.com/Hanah7511/Finguard-LLM-Guardrails-Gateway) and [SECURITY.md](https://github.com/Hanah7511/Finguard-LLM-Guardrails-Gateway/blob/main/SECURITY.md) for what each check does and how well it works.
+
+---
+
+## Running the LLM reliably
+
+*(The law-search cache is built; the rest comes with the Summarization agent, the first agent with an LLM.)* An LLM in production fails in ordinary ways: the service is busy, a call times out, an answer is weak, the bill grows unnoticed. FinIntel handles each one:
+
+| Need | How FinIntel will handle it | Why |
+|---|---|---|
+| **Retry with backoff** | When the LLM service times out or says "too many requests", wait and try again: 1 s, then 2 s, then 4 s, then stop | Short outages pass on their own; waiting longer each time avoids hammering a busy service |
+| **Safe fallback** | If every try fails, the alert is marked "needs analyst review" with what was gathered so far. No half-written draft is ever passed on | A missing draft is safe; a wrong one is not |
+| **Confidence score** | Each SAR draft is scored from FinGuard's checks: how many legal claims were supported by the law they cite. A low score is flagged to the analyst | The analyst sees at a glance which drafts need the closest reading |
+| **Cost and tokens per alert** | Every LLM call records its tokens, cost and time; the totals are kept per alert, for example "this alert: 2,100 tokens, $0.003, 4 s" | Shows what an investigation really costs, and catches a prompt that suddenly grows |
+| **Law-search cache** ✅ | The same law question gets the stored answer instead of a new search; the cache is cleared when the law index is rebuilt | The law does not change between runs, so searching again only wastes time. A cache hit also skips loading the search model |
+
+**Why the law cache is safe:** the law questions come from fixed templates chosen by the alert's pattern (every alert asks the SAR rule; a structuring alert also asks the structuring rule; a cash payment also asks the cash reporting rule). A question never contains a name, an amount or a case id, so two structuring alerts share the same cached law and nothing about either case is stored.
+
+**What is deliberately *not* cached:**
+- **LLM answers and SAR drafts.** Two alerts with the same pattern still have different customers, amounts and dates. A cached draft would put the wrong facts in a SAR, and could carry one customer's details into another customer's case. In AML that is a data leak, and every case must be investigated on its own facts.
+- **Transaction and money-trail lookups.** They are database queries, so they cost no LLM tokens, and new payments arrive all the time, so a stored answer could miss the newest ones.
+
+The real cost in FinIntel will be the LLM calls. For those, the plan is the LLM provider's own prompt caching, which reuses the fixed part of the prompt (instructions and law text) at a lower price, never the answer.
+
+FinGuard already has its own versions of some of these for its checks (cost per call, a confidence gate, a time limit and a fail-safe "needs review" answer). FinIntel adds them at the level of a whole investigation.
 
 ---
 
@@ -278,6 +307,50 @@ TXN-1:
 
 **Why there is no LLM in it yet:** in an agent, the LLM's job is to choose which tool to call. This agent has one tool, so there is nothing to choose. Building it as fixed steps first proved the connections (FinIntel → FinGuard → SQL Server → masked result) without an LLM's cost and risks. The graph is built with LangGraph so an LLM can be added later without a rewrite.
 
+The agent also sends the alert's party names to `finguard_assess_risk` and keeps only the tokens FinGuard returns (for example `[ORGANIZATION_1]`), so the next agent can screen a party without ever seeing its name.
+
+---
+
+## Built: Compliance agent
+
+The Investigation agent's facts and party tokens in; sanctions results and the law that applies out.
+
+```
+alert + party tokens from the Investigation agent
+   ↓ 1. finguard_sanctions_screen     every party, by token              "block_and_escalate" → stop, a person takes the case
+   ↓                                                                     "escalate_for_review" → flagged, work goes on
+   ↓ 2. finguard_validate_tool_call   may I run rag_retrieval with       refused              → stop
+   ↓                                  these questions?
+   ↓ 3. law search (cached)           fixed questions for the alert's pattern
+   ↓    finguard_scan_documents       drop any law text with hidden instructions
+sanctions results + the law that applies, with citations
+```
+
+`src/run_alert.py` runs both agents on one alert. One FinGuard process serves both, and each agent signs its calls with its own key. A real run, the second time the alert is run:
+
+```
+ALT-2026-901 (CASE-2026-901, TXN-1)
+  [investigation_agent] assess_risk -> LOW (0.18), recommendation=proceed
+  [investigation_agent] validate_tool_call transaction_lookup -> approved=True (within_allowlist)
+  [investigation_agent] pii_and_compliance_check -> masked [], safe_to_use=True
+  [investigation_agent] outcome: facts_ready
+  [compliance_agent] sanctions_screen [ORGANIZATION_1] -> clear (country risk STANDARD)
+  [compliance_agent] validate_tool_call rag_retrieval -> approved=True (within_allowlist)
+  [compliance_agent] law search -> 3 sections, scan_documents flagged []
+  [compliance_agent] outcome: law_ready
+
+law that applies:
+  [US] 31 CFR 1020.320(a)  Reports by banks of suspicious transactions  (similarity 0.704)
+  [US] 31 CFR 1020.320(b)  Reports by banks of suspicious transactions  (similarity 0.6)
+  [US] 31 CFR 1020.320(e)  Reports by banks of suspicious transactions  (similarity 0.586)
+
+law-search cache: 1 hits, 0 misses
+```
+
+The first run showed `0 hits, 1 misses`. The second was answered from the cache, so the search model was not loaded at all.
+
+**Why no LLM here either:** which law applies follows from the alert's pattern, and sanctions screening is a fixed check. Fixed steps give the same answer every time and cost nothing; an LLM would add cost and the risk of a made-up citation.
+
 ---
 
 ## Security and data handling
@@ -304,7 +377,7 @@ python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
 
-copy .env.example .env     # set FINGUARD_DIR and AGENT_KEY_INVESTIGATION (same key as in FinGuard's .env)
+copy .env.example .env     # set FINGUARD_DIR, AGENT_KEY_INVESTIGATION and AGENT_KEY_COMPLIANCE (same keys as in FinGuard's .env)
 ```
 
 ```bash
@@ -317,8 +390,11 @@ python -m src.tools.transaction_lookup TXN-1           # the tool on its own
 python -m src.finguard_client                          # can FinIntel reach FinGuard?
 python -m src.agents.investigation_agent ALT-2026-901  # the agent on one alert
 
-# Tests (no FinGuard or SQL Server needed)
-python -m pytest tests -q                              # 21 passed
+# Both agents on one alert (Investigation, then Compliance)
+python -m src.run_alert ALT-2026-901
+
+# Tests (no FinGuard, SQL Server or search model needed)
+python -m pytest tests -q                              # 39 passed
 ```
 
 ---
@@ -331,16 +407,17 @@ finintel-sentinel-ai/
 │   ├── chunking/           chunker.py: splits law sections, keeps citations            ✅
 │   ├── embeddings/         embedder.py: local MiniLM embeddings                         ✅
 │   ├── vector_store/       chroma_store.py: ChromaDB index and search                   ✅
-│   ├── rag/                build_index.py, query.py                                     ✅
+│   ├── rag/                build_index.py, query.py, law_cache.py                       ✅
 │   ├── tools/              transaction_lookup.py: one payment from SQL Server           ✅
-│   ├── agents/             investigation_agent.py ✅ · compliance, summarization        ⬜
-│   └── finguard_client.py  starts FinGuard's MCP server, signs each call               ✅
+│   ├── agents/             investigation_agent.py, compliance_agent.py ✅ · summarization ⬜
+│   ├── finguard_client.py  starts FinGuard's MCP server, signs each call               ✅
+│   └── run_alert.py        runs both agents on one alert                               ✅
 ├── data/
 │   ├── knowledge_base/     us_aml_regulations.json (committed) · local UAE/FATF file (not committed)
 │   └── alerts/             sample_alerts.json: alerts in FinGuard's alert format
-├── tests/                  lookup and agent tests
+├── tests/                  lookup, cache and agent tests
 ├── vector_db/              the ChromaDB index, rebuilt locally (not committed)
-├── .env.example            FINGUARD_DIR and the agent key (.env itself is never committed)
+├── .env.example            FINGUARD_DIR and the agent keys (.env itself is never committed)
 ├── requirements.txt        exact versions
 └── LICENSE                 MIT
 ```
@@ -356,6 +433,7 @@ finintel-sentinel-ai/
 | Law retrieval | Sentence Transformers (all-MiniLM-L6-v2), ChromaDB | A retrieval evaluation set; re-ranking if the evaluation shows a need |
 | Records | SQL Server, SQLAlchemy, pyodbc | Customer history queries |
 | Money trail | — | NetworkX over FinRisk's transaction graph |
+| Reliability | Law-search cache (JSON file, cleared on rebuild) | Retry with backoff, safe fallback, confidence score, cost and token tracking per alert |
 | Testing | pytest | End-to-end tests across all three agents |
 | Serving | Command line | FastAPI, Docker |
 
@@ -365,8 +443,8 @@ finintel-sentinel-ai/
 
 - [x] **Phase 1, law retrieval:** chunking, embeddings, ChromaDB, search with citations, US/UAE/FATF sources
 - [x] **Phase 2, Investigation agent (fixed steps):** FinGuard client, SQL tool, LangGraph graph, tests
-- [ ] **Phase 3, Compliance agent (fixed steps):** sanctions screening of every party, law search for the alert's pattern
-- [ ] **Phase 4, Summarization agent (first LLM):** SAR draft; FinGuard grounding of each legal claim and final check
+- [x] **Phase 3, Compliance agent (fixed steps):** sanctions screening of every party, law search for the alert's pattern, law-search cache
+- [ ] **Phase 4, Summarization agent (first LLM):** SAR draft; FinGuard grounding of each legal claim and final check; retry with backoff, safe fallback, confidence score, cost and tokens per alert
 - [ ] **Phase 5, richer investigation:** customer history tool, graph tool for the money trail, then an LLM that chooses between the tools
 - [ ] **Phase 6, end to end:** FinRisk exports real alerts; one run from alert to SAR draft; retrieval and agent evaluation; FastAPI and Docker
 
@@ -374,7 +452,9 @@ finintel-sentinel-ai/
 
 ## Known limits
 
-- Only the Investigation agent is built, and it has one tool and no LLM yet.
+- Two of the three agents are built, both as fixed steps; there is no LLM in FinIntel yet. The Investigation agent has one tool.
+- FinRisk's table has no names, so the party in the sample alert is a made-up company, added to show sanctions screening by token.
+- The law questions are templates for a few patterns (the SAR rule, structuring, cash reporting). Other patterns get only the SAR rule for now.
 - The sample alert is written by hand from a payment's row, because FinRisk does not export alerts yet.
 - The payment used in the example run has no personal data, so the run shows no masking. The tests check that only FinGuard's masked text is kept.
 - Law retrieval has no evaluation set yet, so its quality is shown by examples, not measured.

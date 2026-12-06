@@ -28,7 +28,8 @@ class FakeFinGuard:
     def __init__(self, **answers: dict[str, Any]) -> None:
         self.calls: list[str] = []
         self.answers = {
-            "finguard_assess_risk": {"risk_level": "LOW", "risk_score": 0.18, "recommendation": "proceed"},
+            "finguard_assess_risk": {"risk_level": "LOW", "risk_score": 0.18, "recommendation": "proceed",
+                                     "parties": [{"token": "[ORGANIZATION_1]", "type": "company", "aliases": []}]},
             "finguard_validate_tool_call": {"approved": True, "reason": "within_allowlist"},
             "finguard_pii_and_compliance_check": {"masked_text": MASKED, "pii_found": ["IBAN_CODE"],
                                                   "safe_to_use": True, "problems": []},
@@ -148,3 +149,9 @@ def test_error_from_finguard_becomes_a_refusal(key):
     session = FinGuardSession(FakeClient(is_error=True), "investigation_agent")
     with pytest.raises(FinGuardRefused, match="invalid_agent_key"):
         anyio.run(lambda: session.call("finguard_assess_risk", query="q"))
+
+
+def test_party_names_become_tokens():
+    """The agent keeps FinGuard's token for each party, never the name."""
+    result = run(FakeFinGuard(), FakeLookup())
+    assert result["party_tokens"] == ["[ORGANIZATION_1]"]

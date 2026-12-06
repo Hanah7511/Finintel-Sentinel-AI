@@ -33,9 +33,10 @@ SIGNED_TOOLS = frozenset({
     "finguard_finalize_check",
 })
 
-# Which .env variable holds each agent's key. Only the investigation agent exists so far.
+# Which .env variable holds each agent's key.
 KEY_VARIABLES = {
     "investigation_agent": "AGENT_KEY_INVESTIGATION",
+    "compliance_agent": "AGENT_KEY_COMPLIANCE",
 }
 
 # The first call loads FinGuard's models, which can take a minute on a laptop.

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from src.chunking.chunker import chunk_documents, load_law_documents
 from src.embeddings.embedder import Embedder
+from src.rag.law_cache import CACHE_FILE
 from src.vector_store.chroma_store import LawStore
 
 ROOT = Path(__file__).resolve().parents[2]                    # the repo root
@@ -42,6 +43,7 @@ def main() -> None:
     embedder = Embedder()
     vectors = embedder.embed([c.text for c in chunks])
     count = LawStore(INDEX_DIR).rebuild(chunks, vectors, embedder.model_name)
+    CACHE_FILE.unlink(missing_ok=True)  # cached answers came from the old index
 
     by_place = Counter(d.get("jurisdiction", "?") for d in docs)
     print("\n--- Law Index Report -------------------------")

@@ -40,6 +40,7 @@ FACTS_READY = "facts_ready"
 class InvestigationState(TypedDict, total=False):
     alert: dict[str, Any]
     risk_level: str
+    party_tokens: list[str]  # FinGuard's tokens for the people and companies, e.g. [ORGANIZATION_1]; never names
     facts: str  # masked by FinGuard; never the raw database text
     outcome: str  # set once the run is over
     reason: str
@@ -57,9 +58,13 @@ def build_graph(finguard: FinGuardSession, lookup: Callable[[str], str] = transa
             signals=alert["signals"],
             transaction_type=alert.get("transaction_type"),
             case_id=alert["case_id"],
+            # FinGuard stores the names in its case vault and answers with tokens: from here on,
+            # the agents only ever hold the tokens.
+            parties=[alert["party"]] if alert.get("party") else None,
         )
         step = f"assess_risk -> {risk['risk_level']} ({risk['risk_score']}), recommendation={risk['recommendation']}"
-        update: dict[str, Any] = {"risk_level": risk["risk_level"], "steps": [step]}
+        tokens = [p["token"] for p in risk.get("parties") or []]
+        update: dict[str, Any] = {"risk_level": risk["risk_level"], "party_tokens": tokens, "steps": [step]}
         if risk["recommendation"] == "block":
             update |= {"outcome": STOPPED, "reason": "risk assessment said block"}
         return update
