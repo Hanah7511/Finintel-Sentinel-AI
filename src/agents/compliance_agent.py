@@ -21,12 +21,13 @@ from typing import Annotated, Any, Callable, Optional, TypedDict
 import anyio
 from langgraph.graph import END, START, StateGraph
 
+from src.agents.handoff import HANDED_TO_ANALYST, hand_off
 from src.finguard_client import FinGuardRefused, FinGuardSession
 
 AGENT = "compliance_agent"
 
-# How a run can end.
-STOPPED = "stopped_by_finguard"
+# How a run can end: with the law for the next agent, or handed to an analyst. A sanctions hit is
+# handed over too, with its own outcome so it can be seen first.
 SANCTIONS_HIT = "escalated_sanctions_hit"
 LAW_READY = "law_ready"
 
@@ -58,6 +59,7 @@ class ComplianceState(TypedDict, total=False):
     law: list[dict[str, Any]]  # citation, title, jurisdiction, similarity, source link, text
     outcome: str
     reason: str
+    finguard_request_id: str  # when FinGuard's decision ended the run: its audit record
     steps: Annotated[list[str], operator.add]
 
 
@@ -86,8 +88,8 @@ def build_graph(finguard: FinGuardSession, law_search: Optional[LawSearch] = Non
             results.append({"party": token, "recommendation": r["recommendation"], "country_risk": r.get("country_risk")})
             steps.append(f"sanctions_screen {token} -> {r['recommendation']} (country risk {r.get('country_risk')})")
             if r["recommendation"] == "block_and_escalate":  # never continue after a block
-                return {"sanctions": results, "outcome": SANCTIONS_HIT,
-                        "reason": f"{token} matched a sanctions list: a person must take the case", "steps": steps}
+                return {"sanctions": results, **hand_off(f"{token} matched a sanctions list: a person must take the case", r),
+                        "outcome": SANCTIONS_HIT, "steps": steps}
             review = review or r["recommendation"] == "escalate_for_review"
         return {"sanctions": results, "needs_review": review, "steps": steps}
 
@@ -101,7 +103,7 @@ def build_graph(finguard: FinGuardSession, law_search: Optional[LawSearch] = Non
         )
         update: dict[str, Any] = {"steps": [f"validate_tool_call rag_retrieval -> approved={permit['approved']} ({permit['reason']})"]}
         if not permit["approved"]:
-            update |= {"outcome": STOPPED, "reason": f"tool call refused: {permit['reason']}"}
+            update |= hand_off(f"FinGuard refused rag_retrieval: {permit['reason']}", permit)
         return update
 
     async def search_law(state: ComplianceState) -> dict[str, Any]:
@@ -140,10 +142,10 @@ def build_graph(finguard: FinGuardSession, law_search: Optional[LawSearch] = Non
 
 async def check_compliance(alert: dict[str, Any], party_tokens: list[str], finguard: FinGuardSession,
                            law_search: Optional[LawSearch] = None) -> ComplianceState:
-    """Run the agent on one alert. A refusal from FinGuard ends the run as STOPPED."""
+    """Run the agent on one alert. If it cannot finish, the alert is handed to an analyst."""
     try:
         return await build_graph(finguard, law_search).ainvoke(
             {"alert": alert, "party_tokens": party_tokens, "steps": []}
         )
     except FinGuardRefused as exc:
-        return {"alert": alert, "outcome": STOPPED, "reason": str(exc), "steps": []}
+        return {"alert": alert, **hand_off(f"FinGuard refused the agent: {exc}"), "steps": []}

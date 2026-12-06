@@ -12,6 +12,7 @@ import sys
 import anyio
 
 from src.agents import compliance_agent, investigation_agent
+from src.agents.handoff import HANDED_TO_ANALYST
 from src.finguard_client import FinGuardSession, open_finguard
 from src.rag.law_cache import LawSearchCache
 
@@ -20,6 +21,16 @@ def _print_steps(agent: str, result: dict) -> None:
     for step in result.get("steps", []):
         print(f"  [{agent}] {step}")
     print(f"  [{agent}] outcome: {result['outcome']}" + (f" - {result['reason']}" if result.get("reason") else ""))
+
+
+def _handed_over(result: dict) -> bool:
+    """True if the run ended by handing the alert to a person; prints the hand-over."""
+    if result["outcome"] not in (HANDED_TO_ANALYST, compliance_agent.SANCTIONS_HIT):
+        return False
+    print(f"\nHANDED TO ANALYST: {result['reason']}")
+    if result.get("finguard_request_id"):
+        print(f"  FinGuard audit record: {result['finguard_request_id']}")
+    return True
 
 
 async def main(alert_id: str) -> None:
@@ -34,15 +45,20 @@ async def main(alert_id: str) -> None:
     async with open_finguard() as client:
         found = await investigation_agent.investigate(alert, FinGuardSession(client, investigation_agent.AGENT))
         _print_steps(investigation_agent.AGENT, found)
-        if found["outcome"] != investigation_agent.FACTS_READY:
+        if _handed_over(found):
             return
         checked = await compliance_agent.check_compliance(
             alert, found.get("party_tokens", []), FinGuardSession(client, compliance_agent.AGENT), law_cache.search
         )
         _print_steps(compliance_agent.AGENT, checked)
+        if _handed_over(checked):
+            return
 
     print("\nfacts (masked by FinGuard):")
     print(found["facts"])
+    if found.get("trail"):
+        print("\nmoney trail (masked by FinGuard):")
+        print(found["trail"])
     if checked.get("needs_review"):
         print("\nsanctions: possible match, a person must review")
     if checked.get("law"):

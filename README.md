@@ -78,10 +78,10 @@ FinIntel automates the gathering and the first draft, so the analyst can spend t
 | Law-search cache: the same law question is answered from disk; cleared when the index is rebuilt | ✅ Built |
 | One command runs both agents on an alert through one FinGuard process | ✅ Built |
 | Law retrieval eval: 33 questions with expected citations, scored by topic, fails if a passing question breaks | ✅ Built |
-| Tests: 45, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
+| Tests: 70, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
 | Summarization agent: SAR draft written by an LLM, checked by FinGuard | 🟡 Next |
 | Reliable LLM calls: retry with backoff, safe fallback, confidence score, cost and tokens per alert | ⬜ Planned (with the Summarization agent) |
-| Graph tool: follow the money trail through FinRisk's transaction graph | ⬜ Planned |
+| Money trail: who a customer paid and was paid by, circles in date order, many-into-one (NetworkX) | ✅ Built |
 | Customer history tool, and an LLM that chooses the Investigation agent's tools | ⬜ Planned |
 | Alerts exported by FinRisk, end-to-end run, evaluation, API and Docker | ⬜ Planned |
 
@@ -129,20 +129,20 @@ flowchart TD
     classDef built fill:#d4edda,stroke:#28a745,color:#000
     classDef next fill:#fff3cd,stroke:#ffc107,color:#000
     classDef planned fill:#e9ecef,stroke:#6c757d,color:#000
-    class I,C,T1,T4,DB,V,FG built
+    class I,C,T1,T3,T4,DB,G,V,FG built
     class S next
-    class T2,T3,G,R planned
+    class T2,R planned
 ```
 
 ### How an alert moves through the system
 
 1. **FinRisk raises an alert** with its risk score, severity and signals (structuring flag, velocity, amount, country...).
-2. **Investigation agent** works out what happened: it looks up the transaction, the customer's history and the money trail. Every result is masked by FinGuard before the agent keeps it.
+2. **Investigation agent** works out what happened: it looks up the transaction and follows the money trail (the customer's history is planned). Every result is masked by FinGuard before the agent keeps it.
 3. **Compliance agent** screens every person and company against sanctions lists (by the token FinGuard gave them, never by name), and searches the law for the rules that match the pattern (for example structuring, or the cash reporting rule).
 4. **Summarization agent** writes the SAR draft. FinGuard checks each legal claim against the law it cites, and runs a final check on the whole report.
 5. **A human analyst** reads the draft, sees the real values that FinGuard masked (only an analyst can unmask them), and decides whether to file.
 
-If FinGuard says no at any step, the run stops. The agents never carry on after a refusal.
+If FinGuard says no at any step, the AI stops: the agents never carry on after a refusal. **But the alert is never dropped:** the run ends as `needs_analyst_review` with the reason and FinGuard's request id, so the analyst can find FinGuard's audit record for that decision. Unsafe text is kept away from the AI; only the reason travels with the case.
 
 ---
 
@@ -154,7 +154,7 @@ An investigation needs three different kinds of information. Each one is fetched
 |---|---|---|---|---|
 | **The law** (text) | "When must a bank file a SAR?" | **Vector RAG**: search the law by meaning; every answer carries its citation | Law is text. Search by meaning finds the right rule even when the question uses different words | ✅ Built |
 | **The records** (rows) | "How much was paid, when, from where? How old is the account?" | **SQL tool**: a fixed, read-only query to FinRisk's SQL Server | Records are exact values. A query returns them exactly; nothing is guessed | ✅ Started (one payment by id) |
-| **The money trail** (connections) | "Who did this account send money to? Is any of them two steps from a sanctioned party? Does money go round in a circle?" | **Graph tool**: query FinRisk's transaction graph directly (accounts as nodes, payments as edges) | Laundering hides in the connections between accounts. A graph answers multi-step questions that rows and text cannot | ⬜ Planned |
+| **The money trail** (connections) | "Who did this account send money to? Is any of them two steps from a sanctioned party? Does money go round in a circle?" | **Graph tool**: query FinRisk's transaction graph directly (accounts as nodes, payments as edges) | Laundering hides in the connections between accounts. A graph answers multi-step questions that rows and text cannot | ✅ Built (NetworkX) |
 
 **Why not Graph RAG over the law?** In AML, the important relationships are in the *transaction data*, not in the law text. Querying the transaction graph directly gives exact links that an auditor can check, instead of links an LLM pulled out of text. The law corpus is small and already organised by citation, so plain vector search is enough for it. This was a deliberate design decision: graph where the connections are, vectors where the meaning is.
 
@@ -165,7 +165,7 @@ An investigation needs three different kinds of information. Each one is fetched
 | | Investigation agent | Compliance agent | Summarization agent |
 |---|---|---|---|
 | **Job** | What happened, and who is involved | Are any parties sanctioned; which law applies | Write the SAR draft |
-| **Tools** | `transaction_lookup` ✅, `customer_history`, graph tool | `sanctions_check` (FinGuard), `rag_retrieval` (law search ✅) | `report_template` |
+| **Tools** | `transaction_lookup` ✅, `money_trail` ✅, `customer_history` | `sanctions_check` (FinGuard), `rag_retrieval` (law search ✅) | `report_template` |
 | **FinGuard checks** | risk triage, tool permission, personal data masking, hidden instructions in results | sanctions screening, tool permission, hidden instructions in the law text | grounding of every legal claim, final check |
 | **LLM?** | Not yet: one tool, nothing to choose. An LLM is added once it has several tools to choose between | No: fixed steps | Yes: writing the draft is language work |
 | **Status** | ✅ Built (fixed steps) | ✅ Built (fixed steps) | 🟡 Next |
@@ -299,7 +299,7 @@ Examples show the search *can* work; an eval shows *how often* it does. `evals/r
 
 ## Built: Investigation agent
 
-One alert in; masked facts about the payment out.
+One alert in; masked facts about the payment and its money trail out.
 
 ```
 alert (data/alerts/sample_alerts.json)
@@ -308,8 +308,14 @@ alert (data/alerts/sample_alerts.json)
    ↓ 3. transaction_lookup                 one payment from FinRisk's SQL Server
    ↓    finguard_pii_and_compliance_check  mask personal data, look for    not safe    → stop
    ↓                                       hidden instructions
-masked facts, ready for the next agent
+   ↓ 4. finguard_validate_tool_call        may I run money_trail for       refused     → stop
+   ↓                                       this payment's customer?
+   ↓ 5. money_trail                        the customer's payments graph
+   ↓    finguard_pii_and_compliance_check  mask and check, as in step 3    not safe    → stop
+masked facts and masked money trail, ready for the next agent
 ```
+
+The customer id for step 4 is read from the payment found in step 3, so the trail always belongs to the alert's own payment.
 
 A real run against FinRisk's database and FinGuard:
 
@@ -334,9 +340,50 @@ TXN-1:
   new_device_flag: 1
 ```
 
-**Why there is no LLM in it yet:** in an agent, the LLM's job is to choose which tool to call. This agent has one tool, so there is nothing to choose. Building it as fixed steps first proved the connections (FinIntel → FinGuard → SQL Server → masked result) without an LLM's cost and risks. The graph is built with LangGraph so an LLM can be added later without a rewrite.
+**Why there is no LLM in it yet:** in an agent, the LLM's job is to choose which tool to call. This agent always needs the same two tools in the same order, so there is nothing to choose yet. Building it as fixed steps first proved the connections (FinIntel → FinGuard → SQL Server → masked result) without an LLM's cost and risks. The graph is built with LangGraph so an LLM can be added later without a rewrite.
 
 The agent also sends the alert's party names to `finguard_assess_risk` and keeps only the tokens FinGuard returns (for example `[ORGANIZATION_1]`), so the next agent can screen a party without ever seeing its name.
+
+### The money trail
+
+`src/tools/money_trail.py` reads the payment links from FinRisk's table (read-only, never the label columns) and builds a graph in memory with NetworkX: every account is a point, every payment an arrow from payer to payee, following `transaction_direction`. The whole table (64,000 payments) takes about 3 seconds, so it is built once per run. For one customer it reports:
+
+| Section | What it shows |
+|---|---|
+| Sent to / received from | Every account, with total amount, number of payments, dates and payment ids |
+| Next step | Where the accounts it paid sent money next. Only the bank's own customers' payments are in the data, so money paid to an outside account cannot be followed, and the output says so |
+| Money coming back round | Circles of up to 4 payments that return to the customer, **only if the payments are in date order** |
+| Many into one | Accounts with more senders than 99% of the accounts that receive money (more than 17 in this data) |
+
+From the live run, with FinGuard's masking:
+
+```
+[investigation_agent] validate_tool_call money_trail -> approved=True (within_allowlist)
+[investigation_agent] money_trail + pii_and_compliance_check -> masked ['US_BANK_NUMBER'], safe_to_use=True
+
+CUST-1 money trail
+sent to: 32 account(s), 32 payment(s), $4,043,215.80
+  CUST-1 -> ACCT-[US_BANK_NUMBER_1]: $2,233,061.00 in 1 payment(s), 2026-07-02 [TXN-36973]
+  ...
+received from: 16 account(s), 16 payment(s), $112,290.66
+  ACCT-[US_BANK_NUMBER_9] -> CUST-1: $4,329.12 in 1 payment(s), 2026-04-05 [TXN-1]
+  ...
+money coming back round, payments in date order (up to 4 payments): none
+```
+
+FinGuard masks the outside account numbers as per-case tokens, so the same account keeps the same token throughout the case, and only an analyst can unmask it. A customer with a circle (CUST-52) shows:
+
+```
+CUST-52 -> CUST-1050 -> CUST-1241 -> CUST-52 [TXN-41575 2027-01-07, TXN-48366 2027-07-08, TXN-6876 2027-07-31]
+```
+
+**Why the date order matters:** a circle of accounts is only money going round if each payment comes after the one before. Run for every customer, the tool finds 584 circles (a circle counted once for each customer in it). In 536 of them the payments are in the wrong order, so without the check about 9 in 10 reported circles would have been false. With it, 48 remain.
+
+**Facts, not accusations:** FinRisk's own permutation test found no ring signal in this table, so these circles may well be chance. The tool reports what the payments show, with payment ids as evidence; whether it is suspicious is decided by FinRisk's score and the analyst.
+
+**How it differs from FinRisk's graph layer:** FinRisk uses graph methods to *detect*: it scores payments and raises alerts. The money trail is for *investigating* one alert: it lists the exact accounts, payments and dates a SAR needs. It is a graph tool over transaction data, not Graph RAG.
+
+**Why NetworkX and not Neo4j:** 64,000 payments fit in memory and build in seconds, with no database server to run (in CI or for anyone who clones the repo). FinRisk's graph code uses NetworkX too. A graph database would replace only `load_graph()`; the agent, FinGuard's checks and the tests would not change.
 
 ---
 
@@ -391,7 +438,7 @@ The first run showed `0 hits, 1 misses`. The second was answered from the cache,
 | **Raw data is never kept** | A tool result is masked by FinGuard in the same step it is read. Only the masked text enters the agent's state |
 | **The database is read-only** | One fixed query with the id passed as a parameter, so it cannot be turned into SQL injection. Only ids shaped `TXN-<digits>` are accepted |
 | **No answer leakage** | The label columns FinRisk is graded on (`fraud_label`, `label_source`, `fraud_rule_name`) are never read |
-| **A refusal is final** | Any "no" from FinGuard ends the run |
+| **A refusal is final, a case is never lost** | Any "no" from FinGuard ends the AI's work, and the alert goes to an analyst with the reason and FinGuard's audit record id (`src/agents/handoff.py`). Blocking unsafe text from the AI and losing the case are different things: the first is right, the second never happens |
 | **Licensed text stays local** | UAE and FATF texts and the vector index are gitignored, so only public-domain law is committed |
 | **A person decides** | FinIntel drafts; an analyst decides whether a SAR is filed |
 
@@ -416,6 +463,7 @@ python -m src.rag.query "When must a bank file a suspicious activity report?"
 
 # Investigation agent
 python -m src.tools.transaction_lookup TXN-1           # the tool on its own
+python -m src.tools.money_trail CUST-52                # the money trail on its own
 python -m src.finguard_client                          # can FinIntel reach FinGuard?
 python -m src.agents.investigation_agent ALT-2026-901  # the agent on one alert
 
@@ -423,7 +471,7 @@ python -m src.agents.investigation_agent ALT-2026-901  # the agent on one alert
 python -m src.run_alert ALT-2026-901
 
 # Tests (no FinGuard, SQL Server or search model needed)
-python -m pytest tests -q                              # 45 passed
+python -m pytest tests -q                              # 70 passed
 
 # Law retrieval eval (needs the index)
 python -m evals.run_retrieval_eval                     # compare with the baseline
@@ -441,7 +489,7 @@ finintel-sentinel-ai/
 │   ├── embeddings/         embedder.py: local MiniLM embeddings                         ✅
 │   ├── vector_store/       chroma_store.py: ChromaDB index and search                   ✅
 │   ├── rag/                build_index.py, query.py, law_cache.py                       ✅
-│   ├── tools/              transaction_lookup.py: one payment from SQL Server           ✅
+│   ├── tools/              transaction_lookup.py, money_trail.py (payments graph)        ✅
 │   ├── agents/             investigation_agent.py, compliance_agent.py ✅ · summarization ⬜
 │   ├── finguard_client.py  starts FinGuard's MCP server, signs each call               ✅
 │   └── run_alert.py        runs both agents on one alert                               ✅
@@ -466,7 +514,7 @@ finintel-sentinel-ai/
 | Guardrails | FinGuard over MCP (stdio) | The same for all three agents |
 | Law retrieval | Sentence Transformers (all-MiniLM-L6-v2), ChromaDB, a retrieval eval with a regression baseline | Re-ranking or keyword search if the eval shows they help; a minimum similarity |
 | Records | SQL Server, SQLAlchemy, pyodbc | Customer history queries |
-| Money trail | — | NetworkX over FinRisk's transaction graph |
+| Money trail | NetworkX, over FinRisk's payments table | A time limit on circles; a graph database only if the data outgrows memory |
 | Reliability | Law-search cache (JSON file, cleared on rebuild) | Retry with backoff, safe fallback, confidence score, cost and token tracking per alert |
 | Testing | pytest | End-to-end tests across all three agents |
 | Serving | Command line | FastAPI, Docker |
@@ -479,14 +527,15 @@ finintel-sentinel-ai/
 - [x] **Phase 2, Investigation agent (fixed steps):** FinGuard client, SQL tool, LangGraph graph, tests
 - [x] **Phase 3, Compliance agent (fixed steps):** sanctions screening of every party, law search for the alert's pattern, law-search cache
 - [ ] **Phase 4, Summarization agent (first LLM):** SAR draft; FinGuard grounding of each legal claim and final check; retry with backoff, safe fallback, confidence score, cost and tokens per alert
-- [ ] **Phase 5, richer investigation:** customer history tool, graph tool for the money trail, then an LLM that chooses between the tools
+- [ ] **Phase 5, richer investigation:** money trail ✅; customer history tool, then an LLM that chooses between the tools
 - [ ] **Phase 6, end to end:** FinRisk exports real alerts; one run from alert to SAR draft; retrieval and agent evaluation; FastAPI and Docker
 
 ---
 
 ## Known limits
 
-- Two of the three agents are built, both as fixed steps; there is no LLM in FinIntel yet. The Investigation agent has one tool.
+- Two of the three agents are built, both as fixed steps; there is no LLM in FinIntel yet.
+- The money trail has no time limit on a circle: CUST-52's money took six months to come back. Only the bank's customers' payments are in the data, so the trail stops at outside accounts.
 - FinRisk's table has no names, so the party in the sample alert is a made-up company, added to show sanctions screening by token.
 - The law questions are templates for a few patterns (the SAR rule, structuring, cash reporting). Other patterns get only the SAR rule for now.
 - The sample alert is written by hand from a payment's row, because FinRisk does not export alerts yet.

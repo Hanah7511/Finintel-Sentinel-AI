@@ -6,8 +6,9 @@ from typing import Any
 import anyio
 
 from src.agents.compliance_agent import (
-    CASH_QUESTION, LAW_READY, SANCTIONS_HIT, SAR_QUESTION, STOPPED, SIGNAL_QUESTIONS, check_compliance, law_questions,
+    CASH_QUESTION, LAW_READY, SANCTIONS_HIT, SAR_QUESTION, SIGNAL_QUESTIONS, check_compliance, law_questions,
 )
+from src.agents.handoff import HANDED_TO_ANALYST
 from src.finguard_client import FinGuardRefused
 
 ALERT = {
@@ -119,7 +120,7 @@ def test_no_parties_skips_screening():
 def test_refused_law_search_stops():
     search = FakeLawSearch()
     result = run(FakeFinGuard(finguard_validate_tool_call={"approved": False, "reason": "not_in_allowlist"}), search)
-    assert result["outcome"] == STOPPED
+    assert result["outcome"] == HANDED_TO_ANALYST
     assert search.questions == []
 
 
@@ -138,5 +139,13 @@ def test_the_same_chunk_from_two_questions_counts_once():
 
 def test_hard_refusal_ends_the_run():
     result = run(FakeFinGuard(finguard_sanctions_screen=FinGuardRefused("refused: invalid_agent_key")), FakeLawSearch())
-    assert result["outcome"] == STOPPED
+    assert result["outcome"] == HANDED_TO_ANALYST
     assert "invalid_agent_key" in result["reason"]
+
+
+def test_a_sanctions_hit_is_handed_over_with_finguards_record():
+    hit = {"recommendation": "block_and_escalate", "country_risk": "HIGH", "request_id": "REQ-TEST-7"}
+    result = run(FakeFinGuard(finguard_sanctions_screen=hit), FakeLawSearch())
+    assert result["outcome"] == SANCTIONS_HIT
+    assert result["finguard_request_id"] == "REQ-TEST-7"
+    assert "sanctions list" in result["reason"]
