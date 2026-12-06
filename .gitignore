@@ -13,3 +13,6 @@ data/knowledge_base/aml_regulations_local.json
 
 # The ChromaDB index stores the law text, so it is rebuilt locally, never committed
 vector_db/
+
+# The eval review sheet quotes law text (UAE/FATF included), so it stays local
+evals/review_sheet.txt
