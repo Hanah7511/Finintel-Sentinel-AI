@@ -77,7 +77,8 @@ FinIntel automates the gathering and the first draft, so the analyst can spend t
 | Compliance agent: sanctions screening of every party (by token), law search for the alert's pattern | ✅ Built |
 | Law-search cache: the same law question is answered from disk; cleared when the index is rebuilt | ✅ Built |
 | One command runs both agents on an alert through one FinGuard process | ✅ Built |
-| Tests: 39, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
+| Law retrieval eval: 33 questions with expected citations, scored by topic, fails if a passing question breaks | ✅ Built |
+| Tests: 45, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
 | Summarization agent: SAR draft written by an LLM, checked by FinGuard | 🟡 Next |
 | Reliable LLM calls: retry with backoff, safe fallback, confidence score, cost and tokens per alert | ⬜ Planned (with the Summarization agent) |
 | Graph tool: follow the money trail through FinRisk's transaction graph | ⬜ Planned |
@@ -249,7 +250,7 @@ US federal AML law (public domain, in the repo)              data/knowledge_base
       ↓ chunk   ~1,000 characters, 200 overlap, cut at sentence ends, citation kept on every chunk
       ↓ embed   sentence-transformers/all-MiniLM-L6-v2 (runs locally, 384 numbers per chunk, normalised)
       ↓ store   ChromaDB on disk (cosine similarity), telemetry off
-      ↓ query   question → top 3 chunks with jurisdiction, citation, similarity and official source link
+      ↓ query   question → top 3 law sections (best chunk of each) with jurisdiction, citation, similarity and source link
 ```
 
 | Source | Jurisdiction | Sections | In the repo? |
@@ -260,11 +261,39 @@ US federal AML law (public domain, in the repo)              data/knowledge_base
 
 All 112 sections become 293 chunks (US law only: 34 sections, 74 chunks). Each entry records its source URL and retrieval date. `--in US | UAE | International` limits a search to one jurisdiction.
 
+A long section is split into several chunks, and two chunks of the same section often both score high. The search therefore fetches 12 chunks and keeps only the best chunk of each section, so the top 3 are always three different laws.
+
 **Examples:**
 - "When must a bank file a suspicious activity report?" returns 31 CFR 1020.320(a), (b) and (e).
 - "Customer splits cash deposits to avoid the 10000 dollar report" returns the aggregation rule, the legal definition of structuring and the cash reporting rule, though the question never says "structuring".
 - With `--in UAE`, "When must suspicious transactions be reported to the FIU?" returns the CBUAE guidance on filing with the UAE Financial Intelligence Unit.
 - "Politically exposed persons enhanced due diligence" returns FATF Recommendation 12.
+
+**What kind of RAG this is:** advanced RAG over the law, without the generation step yet. Under the base search it has a jurisdiction filter, one chunk per section, a cache, FinGuard's scan of the retrieved text and a regression eval. It is not Graph RAG (the law stays vector search by design) and not yet agentic RAG (the agents' law questions come from fixed templates, not from an LLM).
+
+### Measured: the retrieval eval
+
+Examples show the search *can* work; an eval shows *how often* it does. `evals/retrieval_eval_set.json` holds 33 questions written the way an analyst would ask them, each with the law section(s) that answer it. The expected citations were written from the law text before the search was run, so the search is not graded against itself.
+
+| Topic | Questions | hit@1 | hit@3 | MRR |
+|---|---|---|---|---|
+| SAR rule | 7 | 0.86 | 0.86 | 0.86 |
+| Cash reports | 2 | 0.50 | 1.00 | 0.75 |
+| Structuring | 4 | 0.25 | 1.00 | 0.58 |
+| Beneficial ownership | 4 | 0.75 | 0.75 | 0.75 |
+| Record keeping | 2 | 1.00 | 1.00 | 1.00 |
+| UAE law and guidance | 9 | 0.44 | 0.78 | 0.57 |
+| FATF | 5 | 1.00 | 1.00 | 1.00 |
+| **All** | **33** | **0.67** | **0.88** | **0.76** |
+
+*hit@3: the right law is in the top 3 results, which is what the agents use. hit@1: it is first. MRR: 1 if first, ½ if second, ⅓ if third, 0 if missing.*
+
+**How it is used:** after any change to chunking, the embedding model, the number of results or the index, the eval is run again. It compares the run with the saved baseline (`evals/retrieval_baseline.json`) and **fails if any question that passed before now fails**. It searches the index directly, never through the cache, which would hide a change.
+
+**What it has already shown:**
+- **One chunk per section** made every result list three different laws, but did not raise the score: the missed laws were further down than 4th place. Without the eval, the fix would have looked like it solved the misses.
+- **4 questions are missed**, all because the question's words differ from the law's: "protected from being sued" against "limitation on liability", and "suspects proceeds of crime" matching the UAE definitions article rather than the reporting article (Article 18). Re-ranking or adding keyword search are the next things to try; the eval will show whether either helps.
+- **Vector search always returns something.** A meaningless question still gets three results, at a similarity near 0.2 against about 0.7 for a real one. Before an LLM writes from these results, a minimum similarity will be needed so that a weak match becomes "no relevant law found" instead of a confident wrong answer.
 
 ---
 
@@ -394,7 +423,11 @@ python -m src.agents.investigation_agent ALT-2026-901  # the agent on one alert
 python -m src.run_alert ALT-2026-901
 
 # Tests (no FinGuard, SQL Server or search model needed)
-python -m pytest tests -q                              # 39 passed
+python -m pytest tests -q                              # 45 passed
+
+# Law retrieval eval (needs the index)
+python -m evals.run_retrieval_eval                     # compare with the baseline
+python -m evals.run_retrieval_eval --review            # a sheet for checking the questions by eye
 ```
 
 ---
@@ -415,7 +448,8 @@ finintel-sentinel-ai/
 ├── data/
 │   ├── knowledge_base/     us_aml_regulations.json (committed) · local UAE/FATF file (not committed)
 │   └── alerts/             sample_alerts.json: alerts in FinGuard's alert format
-├── tests/                  lookup, cache and agent tests
+├── evals/                  retrieval_eval_set.json, run_retrieval_eval.py, retrieval_baseline.json
+├── tests/                  lookup, search, cache, eval and agent tests
 ├── vector_db/              the ChromaDB index, rebuilt locally (not committed)
 ├── .env.example            FINGUARD_DIR and the agent keys (.env itself is never committed)
 ├── requirements.txt        exact versions
@@ -430,7 +464,7 @@ finintel-sentinel-ai/
 |---|---|---|
 | Agents | LangGraph | An LLM (OpenAI API) for the Summarization agent, then for tool choice |
 | Guardrails | FinGuard over MCP (stdio) | The same for all three agents |
-| Law retrieval | Sentence Transformers (all-MiniLM-L6-v2), ChromaDB | A retrieval evaluation set; re-ranking if the evaluation shows a need |
+| Law retrieval | Sentence Transformers (all-MiniLM-L6-v2), ChromaDB, a retrieval eval with a regression baseline | Re-ranking or keyword search if the eval shows they help; a minimum similarity |
 | Records | SQL Server, SQLAlchemy, pyodbc | Customer history queries |
 | Money trail | — | NetworkX over FinRisk's transaction graph |
 | Reliability | Law-search cache (JSON file, cleared on rebuild) | Retry with backoff, safe fallback, confidence score, cost and token tracking per alert |
@@ -441,7 +475,7 @@ finintel-sentinel-ai/
 
 ## Roadmap
 
-- [x] **Phase 1, law retrieval:** chunking, embeddings, ChromaDB, search with citations, US/UAE/FATF sources
+- [x] **Phase 1, law retrieval:** chunking, embeddings, ChromaDB, search with citations, US/UAE/FATF sources, one chunk per section, retrieval eval with a baseline
 - [x] **Phase 2, Investigation agent (fixed steps):** FinGuard client, SQL tool, LangGraph graph, tests
 - [x] **Phase 3, Compliance agent (fixed steps):** sanctions screening of every party, law search for the alert's pattern, law-search cache
 - [ ] **Phase 4, Summarization agent (first LLM):** SAR draft; FinGuard grounding of each legal claim and final check; retry with backoff, safe fallback, confidence score, cost and tokens per alert
@@ -457,7 +491,8 @@ finintel-sentinel-ai/
 - The law questions are templates for a few patterns (the SAR rule, structuring, cash reporting). Other patterns get only the SAR rule for now.
 - The sample alert is written by hand from a payment's row, because FinRisk does not export alerts yet.
 - The payment used in the example run has no personal data, so the run shows no masking. The tests check that only FinGuard's masked text is kept.
-- Law retrieval has no evaluation set yet, so its quality is shown by examples, not measured.
+- The retrieval eval's 33 answer keys were written by the developer with AI help and are not yet all checked by a second person; the eval prints how many are unchecked. 33 questions is a small set, so one question moves the score by 3 points.
+- The UAE and FATF scores are only reproducible on a computer that has the local law file; elsewhere those questions are skipped.
 - The law corpus is small and English only. UAE and FATF texts are only on a computer that has the local file.
 
 ---
