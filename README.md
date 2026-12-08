@@ -80,8 +80,9 @@ FinIntel automates the gathering and the first draft, so the analyst can spend t
 | Law-search cache: the same law question is answered from disk; cleared when the index is rebuilt | ✅ Built |
 | One command runs both agents on an alert through one FinGuard process | ✅ Built |
 | Step timer: time per agent step, with FinGuard's share, printed after every run | ✅ Built |
+| Data source layer: the agents read transactions through one small layer, chosen by `DATA_SOURCE` (FinRisk now; IBM's labelled data next) | ✅ Built |
 | Law retrieval eval: 33 questions with expected citations, scored by topic, fails if a passing question breaks | ✅ Built |
-| Tests: 89, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
+| Tests: 94, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
 | Summarization agent: SAR draft written by an LLM, checked by FinGuard | 🟡 Next |
 | Reliable LLM calls: retry with backoff, safe fallback, confidence score, cost and tokens per alert | ⬜ Planned (with the Summarization agent) |
 | Money trail: who a customer paid and was paid by, circles in date order, many-into-one (NetworkX) | ✅ Built |
@@ -330,6 +331,21 @@ The eval now runs both sets, and **fails if an unanswerable question that got no
 
 ---
 
+## Data sources: the agents do not care where the data comes from
+
+The agents read transactions through one small layer (`src/data_sources/`). A source is three things: a `lookup` for one payment, a `trail` for the money around one account, and a file of alerts. Everything else (the agents, FinGuard's checks, the law search, the SAR draft) is the same for every source. `DATA_SOURCE` in `.env` chooses:
+
+| Source | Data | Good for | Status |
+|---|---|---|---|
+| `finrisk` (default) | FinRisk's payments table in SQL Server | Showing the three systems working together | ✅ Built (the same code as before, moved behind the layer) |
+| `ibm` | IBM's AML transactions, with 370 laundering cases labelled by pattern | **Measuring accuracy**: the right answer is known | 🟡 Next |
+
+**Why a layer:** FinRisk's table has no planted laundering, so FinIntel's accuracy cannot be measured on it. IBM's data can measure it, and FinRisk can plug in later as the live source, with no change to the agents.
+
+**Rules every source keeps**, because FinGuard's policy and the agent rely on them: ids are `TXN-<digits>` and `CUST-<digits>` (FinGuard checks these exact shapes), the lookup has a `customer_id:` line, "not found" is a normal answer, and no source ever shows the labels its data is graded on. FinGuard's tool names (`transaction_lookup`, `money_trail`) stay the same for every source, so FinGuard's policy does not change.
+
+---
+
 ## Built: Investigation agent
 
 One alert in; masked facts about the payment and its money trail out.
@@ -505,7 +521,7 @@ python -m src.agents.investigation_agent ALT-2026-901  # the agent on one alert
 python -m src.run_alert ALT-2026-901
 
 # Tests (no FinGuard, SQL Server or search model needed)
-python -m pytest tests -q                              # 89 passed
+python -m pytest tests -q                              # 94 passed
 
 # Law retrieval eval (needs the index)
 python -m evals.run_retrieval_eval                     # compare with the baseline (answerable and unanswerable questions)
@@ -523,6 +539,7 @@ finintel-sentinel-ai/
 │   ├── embeddings/         embedder.py: local MiniLM embeddings                         ✅
 │   ├── vector_store/       chroma_store.py (index, hybrid search), keyword_search.py (BM25, RRF) ✅
 │   ├── rag/                build_index.py, query.py, law_cache.py                       ✅
+│   ├── data_sources/       source.py (the layer, DATA_SOURCE), finrisk.py                 ✅
 │   ├── tools/              transaction_lookup.py, money_trail.py (payments graph)        ✅
 │   ├── agents/             investigation_agent.py, compliance_agent.py ✅ · summarization ⬜
 │   ├── finguard_client.py  starts FinGuard's MCP server, signs each call               ✅

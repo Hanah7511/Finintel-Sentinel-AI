@@ -20,11 +20,9 @@ Run from the repo root:  python -m src.agents.investigation_agent ALT-2026-901
 """
 from __future__ import annotations
 
-import json
 import operator
 import re
 import sys
-from pathlib import Path
 from typing import Annotated, Any, Callable, Optional, TypedDict
 
 import anyio
@@ -32,12 +30,10 @@ from langgraph.graph import END, START, StateGraph
 
 from src.agents.handoff import HANDED_TO_ANALYST, hand_off
 from src.finguard_client import FinGuardRefused, FinGuardSession, open_finguard
+from src.data_sources.source import get_source
 from src.run_trace import RunTrace, timed_node
-from src.tools.money_trail import money_trail
-from src.tools.transaction_lookup import transaction_lookup
 
 AGENT = "investigation_agent"
-ALERTS_PATH = Path(__file__).resolve().parents[2] / "data" / "alerts" / "sample_alerts.json"
 
 # How a run can end: with facts for the next agent, or handed to an analyst.
 FACTS_READY = "facts_ready"
@@ -60,9 +56,10 @@ class InvestigationState(TypedDict, total=False):
     steps: Annotated[list[str], operator.add]  # each step adds its line
 
 
-def build_graph(finguard: FinGuardSession, lookup: Callable[[str], str] = transaction_lookup,
-                trail: Callable[[str], str] = money_trail, trace: Optional[RunTrace] = None):
-    """The agent's steps as a LangGraph graph. Tests pass a fake FinGuard, lookup and trail."""
+def build_graph(finguard: FinGuardSession, lookup: Callable[[str], str], trail: Callable[[str], str],
+                trace: Optional[RunTrace] = None):
+    """The agent's steps as a LangGraph graph. lookup and trail come from the data source;
+    tests pass a fake FinGuard, lookup and trail."""
 
     async def assess_risk(state: InvestigationState) -> dict[str, Any]:
         alert = state["alert"]
@@ -157,8 +154,8 @@ def build_graph(finguard: FinGuardSession, lookup: Callable[[str], str] = transa
 
 
 async def investigate(alert: dict[str, Any], finguard: FinGuardSession,
-                      lookup: Callable[[str], str] = transaction_lookup,
-                      trail: Callable[[str], str] = money_trail, trace: Optional[RunTrace] = None) -> InvestigationState:
+                      lookup: Callable[[str], str], trail: Callable[[str], str],
+                      trace: Optional[RunTrace] = None) -> InvestigationState:
     """Run the agent on one alert. If it cannot finish, the alert is handed to an analyst."""
     try:
         return await build_graph(finguard, lookup, trail, trace).ainvoke({"alert": alert, "steps": []})
@@ -166,18 +163,14 @@ async def investigate(alert: dict[str, Any], finguard: FinGuardSession,
         return {"alert": alert, **hand_off(f"FinGuard refused the agent: {exc}"), "steps": []}
 
 
-def load_alert(alert_id: str) -> Optional[dict[str, Any]]:
-    alerts = json.loads(ALERTS_PATH.read_text(encoding="utf-8"))["alerts"]
-    return next((a for a in alerts if a["alert_id"] == alert_id), None)
-
-
 async def _main(alert_id: str) -> None:
-    alert = load_alert(alert_id)
+    source = get_source()
+    alert = source.load_alert(alert_id)
     if alert is None:
-        print(f"no alert {alert_id} in {ALERTS_PATH.name}")
+        print(f"no alert {alert_id} in {source.alerts_file.name} (data source: {source.name})")
         return
     async with open_finguard() as client:
-        result = await investigate(alert, FinGuardSession(client, AGENT))
+        result = await investigate(alert, FinGuardSession(client, AGENT), source.lookup, source.trail)
     print(f"{alert_id} ({alert['case_id']}, {alert['transaction_id']})")
     for step in result.get("steps", []):
         print(f"  [{AGENT}] {step}")
