@@ -82,7 +82,7 @@ FinIntel automates the gathering and the first draft, so the analyst can spend t
 | Step timer: time per agent step, with FinGuard's share, printed after every run | ✅ Built |
 | Data source layer: the agents read transactions through one small layer, chosen by `DATA_SOURCE` (FinRisk now; IBM's labelled data next) | ✅ Built |
 | Law retrieval eval: 33 questions with expected citations, scored by topic, fails if a passing question breaks | ✅ Built |
-| Tests: 94, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
+| Tests: 104, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
 | Summarization agent: SAR draft written by an LLM, checked by FinGuard | 🟡 Next |
 | Reliable LLM calls: retry with backoff, safe fallback, confidence score, cost and tokens per alert | ⬜ Planned (with the Summarization agent) |
 | Money trail: who a customer paid and was paid by, circles in date order, many-into-one (NetworkX) | ✅ Built |
@@ -338,9 +338,21 @@ The agents read transactions through one small layer (`src/data_sources/`). A so
 | Source | Data | Good for | Status |
 |---|---|---|---|
 | `finrisk` (default) | FinRisk's payments table in SQL Server | Showing the three systems working together | ✅ Built (the same code as before, moved behind the layer) |
-| `ibm` | IBM's AML transactions, with 370 laundering cases labelled by pattern | **Measuring accuracy**: the right answer is known | 🟡 Next |
+| `ibm` | IBM's AML transactions, with 370 laundering cases labelled by pattern | **Measuring accuracy**: the right answer is known | 🟡 Data loaded and lookup built; money trail and pattern naming next |
 
 **Why a layer:** FinRisk's table has no planted laundering, so FinIntel's accuracy cannot be measured on it. IBM's data can measure it, and FinRisk can plug in later as the live source, with no change to the agents.
+
+**IBM's data in FinIntel** (`src/data_sources/ibm_store.py`): IBM's "Transactions for Anti Money Laundering", HI-Small (Altman et al., 2023, data licence CDLA-Sharing-1.0), read from the folder FinRisk keeps it in and loaded once into a DuckDB file outside OneDrive. The data is never committed.
+
+| | |
+|---|---|
+| Transactions | 5,078,345, between 515,088 accounts, in 15 currencies (amounts keep their own currency: no exchange rates are invented) |
+| Laundering cases | 370, each with its pattern: cycle 54, gather-scatter 51, bipartite 49, fan-out 48, scatter-gather 44, stack 43, random 41, fan-in 40 |
+| Case transactions found in the main file | 3,209 of 3,209, each on exactly one line |
+| Laundering transactions in no labelled case | 1,968 of 5,177: labelled laundering, but IBM gives no pattern for them. The false-alarm test must not count their accounts as normal |
+| Load | 134 s once; a 292 MB file. One payment is found in about 10 ms, all payments of one account in under 100 ms |
+
+Each IBM transaction becomes `TXN-<its line in the file>` and each bank + account becomes `CUST-<n>`, the shapes FinGuard's policy already checks, so FinGuard needs no change. The answers (which transactions are laundering, and each case's pattern) are kept in their own tables, which the agents' tools never read; a test checks that a lookup never shows them.
 
 **Rules every source keeps**, because FinGuard's policy and the agent rely on them: ids are `TXN-<digits>` and `CUST-<digits>` (FinGuard checks these exact shapes), the lookup has a `customer_id:` line, "not found" is a normal answer, and no source ever shows the labels its data is graded on. FinGuard's tool names (`transaction_lookup`, `money_trail`) stay the same for every source, so FinGuard's policy does not change.
 
@@ -517,11 +529,14 @@ python -m src.tools.money_trail CUST-52                # the money trail on its 
 python -m src.finguard_client                          # can FinIntel reach FinGuard?
 python -m src.agents.investigation_agent ALT-2026-901  # the agent on one alert
 
+# IBM's labelled AML data into DuckDB, once (set IBM_AML_DIR in .env first)
+python -m src.data_sources.ibm_store
+
 # Both agents on one alert (Investigation, then Compliance)
 python -m src.run_alert ALT-2026-901
 
 # Tests (no FinGuard, SQL Server or search model needed)
-python -m pytest tests -q                              # 94 passed
+python -m pytest tests -q                              # 104 passed
 
 # Law retrieval eval (needs the index)
 python -m evals.run_retrieval_eval                     # compare with the baseline (answerable and unanswerable questions)
@@ -539,7 +554,7 @@ finintel-sentinel-ai/
 │   ├── embeddings/         embedder.py: local MiniLM embeddings                         ✅
 │   ├── vector_store/       chroma_store.py (index, hybrid search), keyword_search.py (BM25, RRF) ✅
 │   ├── rag/                build_index.py, query.py, law_cache.py                       ✅
-│   ├── data_sources/       source.py (the layer, DATA_SOURCE), finrisk.py                 ✅
+│   ├── data_sources/       source.py (the layer, DATA_SOURCE), finrisk.py, ibm_store.py (IBM in DuckDB) ✅
 │   ├── tools/              transaction_lookup.py, money_trail.py (payments graph)        ✅
 │   ├── agents/             investigation_agent.py, compliance_agent.py ✅ · summarization ⬜
 │   ├── finguard_client.py  starts FinGuard's MCP server, signs each call               ✅

@@ -16,5 +16,8 @@ langgraph==1.2.25
 # Money trail (payment graph in memory)
 networkx==3.4.2
 
+# IBM's labelled AML data (a database in one file, no server)
+duckdb==1.5.6
+
 # Tests (same version as FinGuard)
 pytest==7.4.3
