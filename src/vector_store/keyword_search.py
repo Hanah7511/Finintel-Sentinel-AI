@@ -33,7 +33,7 @@ RRF_K = 60
 # Change this whenever the way law results are chosen changes. The law-search cache keeps only
 # answers made with the current version, so an answer from an older search is never reused.
 # (Kept here, not in chroma_store, so the cache can read it without loading ChromaDB.)
-SEARCH_VERSION = "hybrid-1"
+SEARCH_VERSION = "hybrid-2-min-0.30"
 
 
 def words(text: str) -> List[str]:

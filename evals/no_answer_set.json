@@ -1,0 +1,20 @@
+{
+  "about": "Questions this law index cannot answer. The search should return nothing (no chunk at or above the minimum similarity), never three weak guesses. 'off-topic' has nothing to do with AML; 'near-topic' is about banking or other law that is not in the index, so it is harder.",
+  "items": [
+    {"id": "none-01", "kind": "off-topic", "question": "What is a good recipe for pancakes?"},
+    {"id": "none-02", "kind": "off-topic", "question": "Who won the football world cup in 2022?"},
+    {"id": "none-03", "kind": "off-topic", "question": "How do I reset my email password?"},
+    {"id": "none-04", "kind": "off-topic", "question": "What is the weather like in Dubai in summer?"},
+    {"id": "none-05", "kind": "off-topic", "question": "How do I change a car tyre?"},
+    {"id": "none-06", "kind": "off-topic", "question": "Best programming language for beginners"},
+    {"id": "none-07", "kind": "near-topic", "question": "How is personal income tax calculated?"},
+    {"id": "none-08", "kind": "near-topic", "question": "What are the GDPR rules for deleting customer data?"},
+    {"id": "none-09", "kind": "near-topic", "question": "What interest rate does the central bank set for mortgages?"},
+    {"id": "none-10", "kind": "near-topic", "question": "How long is maternity leave under labour law?"},
+    {"id": "none-11", "kind": "near-topic", "question": "Rules for insider trading on the stock exchange"},
+    {"id": "none-12", "kind": "near-topic", "question": "How do I open a savings account for my child?"},
+    {"id": "none-13", "kind": "near-topic", "question": "What are the capital adequacy requirements under Basel III?"},
+    {"id": "none-14", "kind": "near-topic", "question": "Consumer protection rules for credit card fees"},
+    {"id": "none-15", "kind": "near-topic", "question": "How should a bank handle a customer complaint about an ATM?"}
+  ]
+}

@@ -6,6 +6,7 @@
        -> 2. ask_permission    FinGuard: may I run rag_retrieval with these questions?
        -> 3. search_law        law search for the alert's patterns (cached), then
                                finguard_scan_documents: keep only law text without hidden instructions
+                               no law left (none close enough, or all flagged) -> hand to an analyst
        -> done: sanctions results + the law that applies, with citations
 
 No LLM: the law questions come from fixed templates chosen by the alert's signals. That keeps
@@ -116,8 +117,15 @@ def build_graph(finguard: FinGuardSession, law_search: Optional[LawSearch] = Non
                 if (m["citation"], m.get("part")) not in seen:  # the same chunk from two questions counts once
                     seen.add((m["citation"], m.get("part")))
                     hits.append(hit)
+        # No law to cite means no SAR draft can be grounded, so a person takes over.
+        if not hits:
+            return {"steps": ["law search -> 0 sections above the minimum similarity"],
+                    **hand_off("no usable law: nothing close enough to this alert's pattern")}
         scan = await finguard.call("finguard_scan_documents", documents=[h["text"] for h in hits], case_id=alert["case_id"])
         clean = [hits[i] for i in scan["clean_indices"]]
+        if not clean:
+            return {"steps": [f"law search -> {len(hits)} sections, scan_documents flagged {scan['flagged_indices']}"],
+                    **hand_off("no usable law: every section found was flagged by scan_documents", scan)}
         law = [
             {"citation": h["metadata"]["citation"], "title": h["metadata"].get("title"),
              "jurisdiction": h["metadata"].get("jurisdiction"), "similarity": h["similarity"],

@@ -11,6 +11,10 @@ with the saved baseline and fails (exit code 1) if a question that used to pass 
 
 It searches the index directly, never through the law-search cache: the cache would hide a change.
 
+It also asks questions this law cannot answer (no_answer_set.json). For those the right result is
+nothing at all: the minimum similarity should drop every chunk. A question that returned nothing in
+the baseline and returns law now also counts as a regression.
+
 Run from the repo root:
   python -m evals.run_retrieval_eval                    compare with the baseline
   python -m evals.run_retrieval_eval --save-baseline    accept this run as the new baseline
@@ -26,12 +30,15 @@ from typing import Callable, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 EVAL_SET = ROOT / "evals" / "retrieval_eval_set.json"
+NO_ANSWER_SET = ROOT / "evals" / "no_answer_set.json"
 BASELINE = ROOT / "evals" / "retrieval_baseline.json"
 REVIEW_SHEET = ROOT / "evals" / "review_sheet.txt"  # holds law text, so it is gitignored
 REVIEW_CHARS = 1500
 K = 3
 
-Search = Callable[[str, int, Optional[str]], list[dict]]
+# Returns None when the index holds no law for that jurisdiction (the question is skipped),
+# and [] when it holds the law but nothing is close enough (the question is scored as missed).
+Search = Callable[[str, int, Optional[str]], Optional[list[dict]]]
 
 
 def load_items(path: Path = EVAL_SET) -> list[dict]:
@@ -51,7 +58,7 @@ def run(items: list[dict], search: Search, k: int = K) -> list[dict]:
     rows = []
     for item in items:
         hits = search(item["question"], k, item.get("jurisdiction"))
-        if not hits and item.get("jurisdiction"):
+        if hits is None:
             rows.append({"id": item["id"], "topic": item["topic"], "skipped": True})
             continue
         rows.append({"id": item["id"], "topic": item["topic"], "skipped": False,
@@ -71,6 +78,22 @@ def summarise(rows: list[dict], k: int = K) -> dict:
         f"hit_at_{k}": round(sum(r["rank"] is not None for r in scored) / n, 3),
         "mrr": round(sum(1 / r["rank"] for r in scored if r["rank"]) / n, 3),
     }
+
+
+def run_no_answer(items: list[dict], search: Search, k: int = K) -> list[dict]:
+    """One row per unanswerable question: what came back. Right is nothing."""
+    rows = []
+    for item in items:
+        hits = search(item["question"], k, None) or []
+        rows.append({"id": item["id"], "kind": item["kind"], "question": item["question"],
+                     "got": [(h["metadata"]["citation"], h["similarity"]) for h in hits]})
+    return rows
+
+
+def no_answer_regressions(rows: list[dict], baseline: dict) -> list[str]:
+    """Unanswerable questions that returned nothing in the baseline and return law now."""
+    before = baseline.get("answered_with_nothing", [])
+    return [r["id"] for r in rows if r["got"] and r["id"] in before]
 
 
 def regressions(rows: list[dict], baseline: dict) -> list[str]:
@@ -122,7 +145,13 @@ def _real_search() -> Search:
     store, embedder = LawStore(INDEX_DIR), Embedder()  # loaded once, not once per question
     if store.model_name() != embedder.model_name:
         raise RuntimeError("The index was built with another model: run python -m src.rag.build_index")
-    return lambda question, k, jurisdiction: store.search(question, embedder.embed([question])[0], k, jurisdiction)
+    held = store.jurisdictions()
+
+    def search(question: str, k: int, jurisdiction: Optional[str]) -> Optional[list[dict]]:
+        if jurisdiction and jurisdiction not in held:
+            return None  # e.g. UAE questions in CI, where only US law is indexed
+        return store.search(question, embedder.embed([question])[0], k, jurisdiction)
+    return search
 
 
 def main() -> int:
@@ -133,7 +162,9 @@ def main() -> int:
     args = parser.parse_args()
 
     items = load_items()
-    rows = run(items, _real_search())
+    search = _real_search()
+    rows = run(items, search)
+    no_answer = run_no_answer(load_items(NO_ANSWER_SET), search)
     if args.review:
         write_review_sheet(items, rows)
         print(f"\nreview sheet written: {REVIEW_SHEET.relative_to(ROOT)}  (open it in VS Code)")
@@ -160,20 +191,32 @@ def main() -> int:
         expected = {item["id"]: item["expected"] for item in items}
         for r in missed:
             print(f"  {r['id']}: expected {expected[r['id']]}\n          got      {r['got']}")
+    empty = [r["id"] for r in no_answer if not r["got"]]
+    print(f"\nquestions this law cannot answer: {len(empty)} of {len(no_answer)} correctly got nothing")
+    for r in no_answer:
+        if r["got"]:
+            top = max(sim for _, sim in r["got"])
+            print(f"  {r['id']} ({r['kind']}) got {len(r['got'])} section(s), best similarity {top}: {r['question']}")
+
     if unverified:
         print(f"\nnote: {unverified} of {len(items)} questions are not yet checked by a person ('verified': false)")
 
     if args.save_baseline:
         passed = [r["id"] for r in rows if not r["skipped"] and r["rank"] is not None]
-        BASELINE.write_text(json.dumps({**summary, "k": K, "passed": passed}, indent=2) + "\n", encoding="utf-8")
+        BASELINE.write_text(json.dumps({**summary, "k": K, "passed": passed, "answered_with_nothing": empty},
+                                       indent=2) + "\n", encoding="utf-8")
         print(f"\nbaseline saved: {BASELINE.relative_to(ROOT)}")
         return 0
     if not BASELINE.exists():
         print("\nno baseline yet: run again with --save-baseline to accept this run")
         return 0
-    broken = regressions(rows, json.loads(BASELINE.read_text(encoding="utf-8")))
+    baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
+    broken, now_answered = regressions(rows, baseline), no_answer_regressions(no_answer, baseline)
     if broken:
         print(f"\nFAIL: {len(broken)} question(s) passed in the baseline and fail now: {broken}")
+    if now_answered:
+        print(f"\nFAIL: {len(now_answered)} unanswerable question(s) got nothing in the baseline and get law now: {now_answered}")
+    if broken or now_answered:
         return 1
     print("\nOK: no question that passed in the baseline fails now")
     return 0

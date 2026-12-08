@@ -72,6 +72,7 @@ FinIntel automates the gathering and the first draft, so the analyst can spend t
 |---|---|
 | Law retrieval: chunking, embeddings, ChromaDB, search with citations (US, UAE, FATF) | ✅ Built |
 | Hybrid law search: meaning (vectors) and keywords (BM25), joined by rank fusion; right law in the top 3 for 97% of eval questions | ✅ Built |
+| Minimum similarity: law too far in meaning is never returned; no law left means the alert goes to an analyst | ✅ Built |
 | FinGuard client: starts FinGuard's MCP server, signs every call with the agent's key | ✅ Built |
 | SQL tool: look up one payment in FinRisk's SQL Server | ✅ Built |
 | Investigation agent (LangGraph, fixed steps, every step through FinGuard) | ✅ Built |
@@ -80,7 +81,7 @@ FinIntel automates the gathering and the first draft, so the analyst can spend t
 | One command runs both agents on an alert through one FinGuard process | ✅ Built |
 | Step timer: time per agent step, with FinGuard's share, printed after every run | ✅ Built |
 | Law retrieval eval: 33 questions with expected citations, scored by topic, fails if a passing question breaks | ✅ Built |
-| Tests: 81, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
+| Tests: 89, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
 | Summarization agent: SAR draft written by an LLM, checked by FinGuard | 🟡 Next |
 | Reliable LLM calls: retry with backoff, safe fallback, confidence score, cost and tokens per alert | ⬜ Planned (with the Summarization agent) |
 | Money trail: who a customer paid and was paid by, circles in date order, many-into-one (NetworkX) | ✅ Built |
@@ -308,7 +309,24 @@ Examples show the search *can* work; an eval shows *how often* it does. `evals/r
 - **The trade-off: hit@1 fell from 0.67 to 0.64.** The right law is in the top 3 more often, but first slightly less often (structuring questions now find it 2nd or 3rd). The agents use all three results, so hit@3 is the number that matters for them.
 - **Be careful with the 0.97.** The settings were picked on these same 33 questions, so the score is likely a little optimistic. New questions, written without looking at the results, would give a fairer number.
 - **1 question is still missed** (uae-07, sanctions name screening): the search returns neighbouring sections of the same CBUAE guidance (3.2, 3.4.2, 3.5) instead of 3.4.1.
-- **Vector search always returns something.** A meaningless question still gets three results, at a similarity near 0.2 against about 0.7 for a real one. Before an LLM writes from these results, a minimum similarity will be needed so that a weak match becomes "no relevant law found" instead of a confident wrong answer.
+- **Search always returned something.** A meaningless question still got three results; with keywords added, "What is the weather like in Dubai?" even got a law at similarity −0.10 into its top 3, because of one shared word. Fixed by the minimum similarity below.
+
+### Minimum similarity: "no relevant law" is an answer
+
+A law chunk less similar in meaning than **0.30** is never returned, even if keywords ranked it high. Fewer than 3 results, or none, means nothing else is close enough. If the Compliance agent ends up with no law at all, the alert goes to an analyst: a SAR draft must not be written without law to cite.
+
+**How 0.30 was chosen:** by measuring, on two sets of questions.
+
+| | Lowest / highest similarity | Result at 0.30 |
+|---|---|---|
+| The 33 eval questions (have an answer) | the right law always scored **0.337 or more** | all kept, hit@3 still 0.97 |
+| 15 questions this law cannot answer (`evals/no_answer_set.json`) | 10 of them scored **below 0.30** on every chunk | **10 of 15 get nothing**: all 6 off-topic, 4 of 9 near-topic |
+
+0.30 sits below every right answer, with a small margin, so no right law is thrown away. A higher value would catch more of the unanswerable questions, but would start dropping right answers (the lowest is 0.337).
+
+**What it cannot do:** 5 near-topic questions still get law (GDPR, insider trading, Basel III, credit card fees, ATM complaints; best similarities 0.35 to 0.59). To this model they look like banking law, close enough to AML law in meaning. A similarity threshold cannot separate them; that is the job of FinGuard's grounding check, which rejects any legal claim the cited law does not support. The agents' own law questions are fixed AML questions and score 0.40 or more, so they are not affected.
+
+The eval now runs both sets, and **fails if an unanswerable question that got nothing in the baseline gets law now**. That protects the threshold from being loosened by accident.
 
 ---
 
@@ -414,6 +432,7 @@ alert + party tokens from the Investigation agent
    ↓                                  these questions?
    ↓ 3. law search (cached)           fixed questions for the alert's pattern
    ↓    finguard_scan_documents       drop any law text with hidden instructions
+   ↓    no law left (none close enough, or all flagged)  →  hand to an analyst
 sanctions results + the law that applies, with citations
 ```
 
@@ -486,10 +505,10 @@ python -m src.agents.investigation_agent ALT-2026-901  # the agent on one alert
 python -m src.run_alert ALT-2026-901
 
 # Tests (no FinGuard, SQL Server or search model needed)
-python -m pytest tests -q                              # 81 passed
+python -m pytest tests -q                              # 89 passed
 
 # Law retrieval eval (needs the index)
-python -m evals.run_retrieval_eval                     # compare with the baseline
+python -m evals.run_retrieval_eval                     # compare with the baseline (answerable and unanswerable questions)
 python -m evals.run_retrieval_eval --review            # a sheet for checking the questions by eye
 ```
 
@@ -512,7 +531,7 @@ finintel-sentinel-ai/
 ├── data/
 │   ├── knowledge_base/     us_aml_regulations.json (committed) · local UAE/FATF file (not committed)
 │   └── alerts/             sample_alerts.json: alerts in FinGuard's alert format
-├── evals/                  retrieval_eval_set.json, run_retrieval_eval.py, retrieval_baseline.json
+├── evals/                  retrieval_eval_set.json, no_answer_set.json, run_retrieval_eval.py, retrieval_baseline.json
 ├── tests/                  lookup, search, cache, eval and agent tests
 ├── vector_db/              the ChromaDB index, rebuilt locally (not committed)
 ├── .env.example            FINGUARD_DIR and the agent keys (.env itself is never committed)
@@ -528,7 +547,7 @@ finintel-sentinel-ai/
 |---|---|---|
 | Agents | LangGraph | An LLM (OpenAI API) for the Summarization agent, then for tool choice |
 | Guardrails | FinGuard over MCP (stdio) | The same for all three agents |
-| Law retrieval | Sentence Transformers (all-MiniLM-L6-v2), ChromaDB, BM25 keyword search with rank fusion (own code), a retrieval eval with a regression baseline | A minimum similarity; re-ranking if the eval shows it helps |
+| Law retrieval | Sentence Transformers (all-MiniLM-L6-v2), ChromaDB, BM25 keyword search with rank fusion (own code), a retrieval eval with a regression baseline | Re-ranking if the eval shows it helps; new questions written without seeing the results |
 | Records | SQL Server, SQLAlchemy, pyodbc | Customer history queries |
 | Money trail | NetworkX, over FinRisk's payments table | A time limit on circles; a graph database only if the data outgrows memory |
 | Reliability | Law-search cache (JSON file, cleared on rebuild) | Retry with backoff, safe fallback, confidence score, cost and token tracking per alert |
@@ -539,7 +558,7 @@ finintel-sentinel-ai/
 
 ## Roadmap
 
-- [x] **Phase 1, law retrieval:** chunking, embeddings, ChromaDB, search with citations, US/UAE/FATF sources, one chunk per section, retrieval eval with a baseline, hybrid search (vectors plus BM25)
+- [x] **Phase 1, law retrieval:** chunking, embeddings, ChromaDB, search with citations, US/UAE/FATF sources, one chunk per section, retrieval eval with a baseline, hybrid search (vectors plus BM25), minimum similarity
 - [x] **Phase 2, Investigation agent (fixed steps):** FinGuard client, SQL tool, LangGraph graph, tests
 - [x] **Phase 3, Compliance agent (fixed steps):** sanctions screening of every party, law search for the alert's pattern, law-search cache
 - [ ] **Phase 4, Summarization agent (first LLM):** SAR draft; FinGuard grounding of each legal claim and final check; retry with backoff, safe fallback, confidence score, cost and tokens per alert

@@ -20,6 +20,12 @@ from src.vector_store.keyword_search import KeywordIndex, fuse
 
 COLLECTION = "aml_law"
 
+# A law chunk less similar in meaning than this is never returned, even if keywords ranked it high.
+# Chosen from measurements (see README, "Minimum similarity"): every right answer in the retrieval eval
+# scored 0.337 or more, while 10 of 15 questions with no answer in this law scored below 0.30 on every chunk.
+# Below the minimum, "no relevant law found" is the honest answer, not three weak guesses.
+MIN_SIMILARITY = 0.30
+
 
 class LawStore:
     def __init__(self, path: Path) -> None:
@@ -53,14 +59,21 @@ class LawStore:
                 f"{m.get('title', '')} {d}" for d, m in zip(self._chunks["documents"], self._chunks["metadatas"])
             )
 
+    def jurisdictions(self) -> set[str]:
+        """Which law the index holds, e.g. {"US"} in CI, {"US", "UAE", "International"} locally."""
+        self._load()
+        return {m["jurisdiction"] for m in self._chunks["metadatas"]}
+
     def search(self, question: str, query_vector: List[float], k: int = 3,
-               jurisdiction: Optional[str] = None) -> List[dict]:
+               jurisdiction: Optional[str] = None, min_similarity: float = MIN_SIMILARITY) -> List[dict]:
         """Top k law sections, one chunk each; jurisdiction (e.g. "UAE") limits the search to that law.
 
         1. Every chunk is ranked by meaning (vector similarity) and by keywords (BM25).
         2. The two rankings are fused (RRF), so a law found by either search can reach the top.
-        3. Only the best chunk of each section is kept, so k results are k different laws.
-        "similarity" in each result is still the vector similarity: how close in meaning it is.
+        3. Chunks below the minimum similarity are dropped: a keyword match alone is not enough.
+        4. Only the best chunk of each section is kept, so k results are k different laws.
+        "similarity" in each result is the vector similarity: how close in meaning it is.
+        Fewer than k results, or none, means no more law is close enough to the question.
         """
         self._load()
         ids, docs, metas = self._chunks["ids"], self._chunks["documents"], self._chunks["metadatas"]
@@ -78,7 +91,7 @@ class LawStore:
         by_keywords = sorted((i for i in allowed if keyword_scores[i] > 0), key=lambda i: -keyword_scores[i])
 
         hits = [{"text": docs[i], "metadata": metas[i], "similarity": round(similarity[ids[i]], 3)}
-                for i in fuse([by_meaning, by_keywords])]
+                for i in fuse([by_meaning, by_keywords]) if similarity[ids[i]] >= min_similarity]
         return best_chunk_per_section(hits, k)
 
     def model_name(self) -> str:

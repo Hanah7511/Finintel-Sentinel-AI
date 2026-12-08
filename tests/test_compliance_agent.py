@@ -149,3 +149,20 @@ def test_a_sanctions_hit_is_handed_over_with_finguards_record():
     assert result["outcome"] == SANCTIONS_HIT
     assert result["finguard_request_id"] == "REQ-TEST-7"
     assert "sanctions list" in result["reason"]
+
+
+def test_no_law_close_enough_is_handed_to_an_analyst():
+    """The search returned nothing above the minimum similarity: no SAR may be written without law."""
+    finguard = FakeFinGuard()
+    result = run(finguard, FakeLawSearch([]))
+    assert result["outcome"] == HANDED_TO_ANALYST
+    assert "no usable law" in result["reason"]
+    assert "finguard_scan_documents" not in finguard.tools()  # nothing to scan
+
+
+def test_all_law_flagged_is_handed_to_an_analyst():
+    finguard = FakeFinGuard(finguard_scan_documents={"clean_indices": [], "flagged_indices": [0], "safe_to_use": False,
+                                                     "request_id": "REQ-TEST-9"})
+    result = run(finguard, FakeLawSearch())
+    assert result["outcome"] == HANDED_TO_ANALYST
+    assert result["finguard_request_id"] == "REQ-TEST-9"
