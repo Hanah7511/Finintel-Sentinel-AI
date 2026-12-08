@@ -6,7 +6,8 @@ What it saves is time, not money: law search runs locally, but a miss loads the 
 (several seconds); a hit does not load it at all.
 
 The file lives inside vector_db/ (never committed), and build_index deletes it after every rebuild,
-so an answer can never come from an older index.
+so an answer can never come from an older index. Each answer is also stamped with the search version:
+when the way results are chosen changes (e.g. hybrid search), older answers are dropped on load.
 """
 from __future__ import annotations
 
@@ -15,16 +16,22 @@ import json
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from src.vector_store.keyword_search import SEARCH_VERSION
+
 CACHE_FILE = Path(__file__).resolve().parents[2] / "vector_db" / "law_cache.json"
 
 Search = Callable[[str, int, Optional[str]], List[dict]]
 
 
 class LawSearchCache:
-    def __init__(self, search: Optional[Search] = None, path: Path = CACHE_FILE) -> None:
+    def __init__(self, search: Optional[Search] = None, path: Path = CACHE_FILE,
+                 version: str = SEARCH_VERSION) -> None:
         self._search = search  # None: the real law search, loaded on the first miss
         self.path = path
-        self._entries: dict[str, dict] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        self.version = version
+        saved = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        # Answers from an older search version are dropped, never reused.
+        self._entries: dict[str, dict] = {key: e for key, e in saved.items() if e.get("search_version") == version}
         self.hits = 0
         self.misses = 0
 
@@ -41,7 +48,8 @@ class LawSearchCache:
             return self._entries[key]["results"]
         self.misses += 1
         results = self._run(question, k, jurisdiction)
-        self._entries[key] = {"question": question, "k": k, "jurisdiction": jurisdiction, "results": results}
+        self._entries[key] = {"question": question, "k": k, "jurisdiction": jurisdiction,
+                              "search_version": self.version, "results": results}
         self._save()
         return results
 

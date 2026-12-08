@@ -71,14 +71,16 @@ FinIntel automates the gathering and the first draft, so the analyst can spend t
 | Part | Status |
 |---|---|
 | Law retrieval: chunking, embeddings, ChromaDB, search with citations (US, UAE, FATF) | ✅ Built |
+| Hybrid law search: meaning (vectors) and keywords (BM25), joined by rank fusion; right law in the top 3 for 97% of eval questions | ✅ Built |
 | FinGuard client: starts FinGuard's MCP server, signs every call with the agent's key | ✅ Built |
 | SQL tool: look up one payment in FinRisk's SQL Server | ✅ Built |
 | Investigation agent (LangGraph, fixed steps, every step through FinGuard) | ✅ Built |
 | Compliance agent: sanctions screening of every party (by token), law search for the alert's pattern | ✅ Built |
 | Law-search cache: the same law question is answered from disk; cleared when the index is rebuilt | ✅ Built |
 | One command runs both agents on an alert through one FinGuard process | ✅ Built |
+| Step timer: time per agent step, with FinGuard's share, printed after every run | ✅ Built |
 | Law retrieval eval: 33 questions with expected citations, scored by topic, fails if a passing question breaks | ✅ Built |
-| Tests: 70, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
+| Tests: 81, with a fake FinGuard, a fake law search and an in-memory database | ✅ Built |
 | Summarization agent: SAR draft written by an LLM, checked by FinGuard | 🟡 Next |
 | Reliable LLM calls: retry with backoff, safe fallback, confidence score, cost and tokens per alert | ⬜ Planned (with the Summarization agent) |
 | Money trail: who a customer paid and was paid by, circles in date order, many-into-one (NetworkX) | ✅ Built |
@@ -106,7 +108,7 @@ flowchart TD
         T1["SQL tool<br/>transaction_lookup"]
         T2["SQL tool<br/>customer_history"]
         T3["Graph tool<br/>money trail"]
-        T4["Vector RAG<br/>law search"]
+        T4["Hybrid RAG<br/>law search"]
     end
 
     I --> T1
@@ -152,11 +154,11 @@ An investigation needs three different kinds of information. Each one is fetched
 
 | Information | Example question | How FinIntel gets it | Why this method | Status |
 |---|---|---|---|---|
-| **The law** (text) | "When must a bank file a SAR?" | **Vector RAG**: search the law by meaning; every answer carries its citation | Law is text. Search by meaning finds the right rule even when the question uses different words | ✅ Built |
+| **The law** (text) | "When must a bank file a SAR?" | **Hybrid RAG**: search the law by meaning and by keywords; every answer carries its citation | Law is text. Meaning finds the rule when the question uses different words; keywords find it when the question uses the law's exact terms | ✅ Built |
 | **The records** (rows) | "How much was paid, when, from where? How old is the account?" | **SQL tool**: a fixed, read-only query to FinRisk's SQL Server | Records are exact values. A query returns them exactly; nothing is guessed | ✅ Started (one payment by id) |
 | **The money trail** (connections) | "Who did this account send money to? Is any of them two steps from a sanctioned party? Does money go round in a circle?" | **Graph tool**: query FinRisk's transaction graph directly (accounts as nodes, payments as edges) | Laundering hides in the connections between accounts. A graph answers multi-step questions that rows and text cannot | ✅ Built (NetworkX) |
 
-**Why not Graph RAG over the law?** In AML, the important relationships are in the *transaction data*, not in the law text. Querying the transaction graph directly gives exact links that an auditor can check, instead of links an LLM pulled out of text. The law corpus is small and already organised by citation, so plain vector search is enough for it. This was a deliberate design decision: graph where the connections are, vectors where the meaning is.
+**Why not Graph RAG over the law?** In AML, the important relationships are in the *transaction data*, not in the law text. Querying the transaction graph directly gives exact links that an auditor can check, instead of links an LLM pulled out of text. The law corpus is small and already organised by citation, so text search (meaning plus keywords) is enough for it. This was a deliberate design decision: graph where the connections are, vectors where the meaning is.
 
 ---
 
@@ -250,7 +252,8 @@ US federal AML law (public domain, in the repo)              data/knowledge_base
       ↓ chunk   ~1,000 characters, 200 overlap, cut at sentence ends, citation kept on every chunk
       ↓ embed   sentence-transformers/all-MiniLM-L6-v2 (runs locally, 384 numbers per chunk, normalised)
       ↓ store   ChromaDB on disk (cosine similarity), telemetry off
-      ↓ query   question → top 3 law sections (best chunk of each) with jurisdiction, citation, similarity and source link
+      ↓ query   question → ranked by meaning (vectors) and by keywords (BM25) → fused (RRF)
+                → top 3 law sections (best chunk of each) with jurisdiction, citation, similarity and source link
 ```
 
 | Source | Jurisdiction | Sections | In the repo? |
@@ -261,30 +264,38 @@ US federal AML law (public domain, in the repo)              data/knowledge_base
 
 All 112 sections become 293 chunks (US law only: 34 sections, 74 chunks). Each entry records its source URL and retrieval date. `--in US | UAE | International` limits a search to one jurisdiction.
 
-A long section is split into several chunks, and two chunks of the same section often both score high. The search therefore fetches 12 chunks and keeps only the best chunk of each section, so the top 3 are always three different laws.
+A long section is split into several chunks, and two chunks of the same section often both score high. The search therefore keeps only the best chunk of each section, so the top 3 are always three different laws.
+
+**Hybrid search: meaning plus keywords.** Every chunk is ranked twice:
+- **by meaning** (vector similarity): finds the law when the question uses other words ("sued" and "liability");
+- **by keywords** (BM25, over the section title and text): finds the law when the question uses its exact, rare terms ("beneficial ownership", "proceeds"). Rare words count more than common ones like "bank".
+
+The two rankings are joined by **Reciprocal Rank Fusion**: a chunk gets 1/(60 + its place) from each list, so a law near the top of either list can reach the top 3. Places are compared, not scores, because the two searches score on different scales. BM25 is a few lines of code (`src/vector_store/keyword_search.py`), not a library: the index has only 293 chunks, so both searches look at every chunk. The `similarity` shown with each result is still the meaning similarity.
+
+The law-search cache stamps every answer with the search version, so answers from the older search are never reused.
 
 **Examples:**
 - "When must a bank file a suspicious activity report?" returns 31 CFR 1020.320(a), (b) and (e).
-- "Customer splits cash deposits to avoid the 10000 dollar report" returns the aggregation rule, the legal definition of structuring and the cash reporting rule, though the question never says "structuring".
+- "Customer splits cash deposits to avoid the 10000 dollar report" returns the aggregation rule, the structuring offence (31 U.S.C. 5324(a)) and the cash reporting rule, though the question never says "structuring".
 - With `--in UAE`, "When must suspicious transactions be reported to the FIU?" returns the CBUAE guidance on filing with the UAE Financial Intelligence Unit.
 - "Politically exposed persons enhanced due diligence" returns FATF Recommendation 12.
 
-**What kind of RAG this is:** advanced RAG over the law, without the generation step yet. Under the base search it has a jurisdiction filter, one chunk per section, a cache, FinGuard's scan of the retrieved text and a regression eval. It is not Graph RAG (the law stays vector search by design) and not yet agentic RAG (the agents' law questions come from fixed templates, not from an LLM).
+**What kind of RAG this is:** advanced RAG over the law, without the generation step yet. Under the base search it has hybrid search (vectors plus keywords), a jurisdiction filter, one chunk per section, a cache, FinGuard's scan of the retrieved text and a regression eval. It is not Graph RAG (the law stays text search by design) and not yet agentic RAG (the agents' law questions come from fixed templates, not from an LLM).
 
 ### Measured: the retrieval eval
 
 Examples show the search *can* work; an eval shows *how often* it does. `evals/retrieval_eval_set.json` holds 33 questions written the way an analyst would ask them, each with the law section(s) that answer it. The expected citations were written from the law text before the search was run, so the search is not graded against itself.
 
-| Topic | Questions | hit@1 | hit@3 | MRR |
-|---|---|---|---|---|
-| SAR rule | 7 | 0.86 | 0.86 | 0.86 |
-| Cash reports | 2 | 0.50 | 1.00 | 0.75 |
-| Structuring | 4 | 0.25 | 1.00 | 0.58 |
-| Beneficial ownership | 4 | 0.75 | 0.75 | 0.75 |
-| Record keeping | 2 | 1.00 | 1.00 | 1.00 |
-| UAE law and guidance | 9 | 0.44 | 0.78 | 0.57 |
-| FATF | 5 | 1.00 | 1.00 | 1.00 |
-| **All** | **33** | **0.67** | **0.88** | **0.76** |
+| Topic | Questions | hit@1 | hit@3 | MRR | hit@3 before (vectors only) |
+|---|---|---|---|---|---|
+| SAR rule | 7 | 1.00 | 1.00 | 1.00 | 0.86 |
+| Cash reports | 2 | 0.50 | 1.00 | 0.75 | 1.00 |
+| Structuring | 4 | 0.00 | 1.00 | 0.46 | 1.00 |
+| Beneficial ownership | 4 | 0.50 | 1.00 | 0.75 | 0.75 |
+| Record keeping | 2 | 1.00 | 1.00 | 1.00 | 1.00 |
+| UAE law and guidance | 9 | 0.44 | 0.89 | 0.61 | 0.78 |
+| FATF | 5 | 1.00 | 1.00 | 1.00 | 1.00 |
+| **All** | **33** | **0.64** | **0.97** | **0.78** | **0.88** |
 
 *hit@3: the right law is in the top 3 results, which is what the agents use. hit@1: it is first. MRR: 1 if first, ½ if second, ⅓ if third, 0 if missing.*
 
@@ -292,7 +303,11 @@ Examples show the search *can* work; an eval shows *how often* it does. `evals/r
 
 **What it has already shown:**
 - **One chunk per section** made every result list three different laws, but did not raise the score: the missed laws were further down than 4th place. Without the eval, the fix would have looked like it solved the misses.
-- **4 questions are missed**, all because the question's words differ from the law's: "protected from being sued" against "limitation on liability", and "suspects proceeds of crime" matching the UAE definitions article rather than the reporting article (Article 18). Re-ranking or adding keyword search are the next things to try; the eval will show whether either helps.
+- **Vectors alone missed 4 questions**, all because the question's words differ from the law's: "protected from being sued" against "limitation on liability", and "suspects proceeds of crime" matching the UAE definitions article rather than the reporting article (Article 18).
+- **Hybrid search found 3 of the 4: hit@3 went from 0.88 to 0.97**, with no question lost. It was chosen by an experiment on this eval: keywords alone scored 0.76 (worse than vectors), vectors plus keywords 0.91, and adding the section title and word forms ("reported", "reports") 0.97. In CI, with US law only, it finds all 19 US questions.
+- **The trade-off: hit@1 fell from 0.67 to 0.64.** The right law is in the top 3 more often, but first slightly less often (structuring questions now find it 2nd or 3rd). The agents use all three results, so hit@3 is the number that matters for them.
+- **Be careful with the 0.97.** The settings were picked on these same 33 questions, so the score is likely a little optimistic. New questions, written without looking at the results, would give a fairer number.
+- **1 question is still missed** (uae-07, sanctions name screening): the search returns neighbouring sections of the same CBUAE guidance (3.2, 3.4.2, 3.5) instead of 3.4.1.
 - **Vector search always returns something.** A meaningless question still gets three results, at a similarity near 0.2 against about 0.7 for a real one. Before an LLM writes from these results, a minimum similarity will be needed so that a weak match becomes "no relevant law found" instead of a confident wrong answer.
 
 ---
@@ -471,7 +486,7 @@ python -m src.agents.investigation_agent ALT-2026-901  # the agent on one alert
 python -m src.run_alert ALT-2026-901
 
 # Tests (no FinGuard, SQL Server or search model needed)
-python -m pytest tests -q                              # 70 passed
+python -m pytest tests -q                              # 81 passed
 
 # Law retrieval eval (needs the index)
 python -m evals.run_retrieval_eval                     # compare with the baseline
@@ -487,11 +502,12 @@ finintel-sentinel-ai/
 ├── src/
 │   ├── chunking/           chunker.py: splits law sections, keeps citations            ✅
 │   ├── embeddings/         embedder.py: local MiniLM embeddings                         ✅
-│   ├── vector_store/       chroma_store.py: ChromaDB index and search                   ✅
+│   ├── vector_store/       chroma_store.py (index, hybrid search), keyword_search.py (BM25, RRF) ✅
 │   ├── rag/                build_index.py, query.py, law_cache.py                       ✅
 │   ├── tools/              transaction_lookup.py, money_trail.py (payments graph)        ✅
 │   ├── agents/             investigation_agent.py, compliance_agent.py ✅ · summarization ⬜
 │   ├── finguard_client.py  starts FinGuard's MCP server, signs each call               ✅
+│   ├── run_trace.py        step timer: time per step, with FinGuard's share            ✅
 │   └── run_alert.py        runs both agents on one alert                               ✅
 ├── data/
 │   ├── knowledge_base/     us_aml_regulations.json (committed) · local UAE/FATF file (not committed)
@@ -512,7 +528,7 @@ finintel-sentinel-ai/
 |---|---|---|
 | Agents | LangGraph | An LLM (OpenAI API) for the Summarization agent, then for tool choice |
 | Guardrails | FinGuard over MCP (stdio) | The same for all three agents |
-| Law retrieval | Sentence Transformers (all-MiniLM-L6-v2), ChromaDB, a retrieval eval with a regression baseline | Re-ranking or keyword search if the eval shows they help; a minimum similarity |
+| Law retrieval | Sentence Transformers (all-MiniLM-L6-v2), ChromaDB, BM25 keyword search with rank fusion (own code), a retrieval eval with a regression baseline | A minimum similarity; re-ranking if the eval shows it helps |
 | Records | SQL Server, SQLAlchemy, pyodbc | Customer history queries |
 | Money trail | NetworkX, over FinRisk's payments table | A time limit on circles; a graph database only if the data outgrows memory |
 | Reliability | Law-search cache (JSON file, cleared on rebuild) | Retry with backoff, safe fallback, confidence score, cost and token tracking per alert |
@@ -523,7 +539,7 @@ finintel-sentinel-ai/
 
 ## Roadmap
 
-- [x] **Phase 1, law retrieval:** chunking, embeddings, ChromaDB, search with citations, US/UAE/FATF sources, one chunk per section, retrieval eval with a baseline
+- [x] **Phase 1, law retrieval:** chunking, embeddings, ChromaDB, search with citations, US/UAE/FATF sources, one chunk per section, retrieval eval with a baseline, hybrid search (vectors plus BM25)
 - [x] **Phase 2, Investigation agent (fixed steps):** FinGuard client, SQL tool, LangGraph graph, tests
 - [x] **Phase 3, Compliance agent (fixed steps):** sanctions screening of every party, law search for the alert's pattern, law-search cache
 - [ ] **Phase 4, Summarization agent (first LLM):** SAR draft; FinGuard grounding of each legal claim and final check; retry with backoff, safe fallback, confidence score, cost and tokens per alert

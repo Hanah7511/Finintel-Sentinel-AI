@@ -24,7 +24,7 @@ def retrieve(question: str, k: int = 3, jurisdiction: Optional[str] = None) -> L
     embedder = Embedder()
     if store.model_name() != embedder.model_name:
         raise RuntimeError("The index was built with another model: run python -m src.rag.build_index")
-    return store.search(embedder.embed([question])[0], k, jurisdiction)
+    return store.search(question, embedder.embed([question])[0], k, jurisdiction)
 
 
 def main() -> None:

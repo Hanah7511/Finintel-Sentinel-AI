@@ -58,3 +58,12 @@ def test_deleted_file_means_a_fresh_search(tmp_path):
     search = FakeSearch()
     LawSearchCache(search, path).search("SAR rule")
     assert search.calls == 1
+
+
+def test_answers_from_an_older_search_version_are_not_reused(tmp_path):
+    """After the search changes (e.g. vector -> hybrid), the old cached answers must not come back."""
+    path = tmp_path / "cache.json"
+    LawSearchCache(FakeSearch(), path, version="vector-1").search("SAR rule")
+    search = FakeSearch()
+    LawSearchCache(search, path, version="hybrid-1").search("SAR rule")
+    assert search.calls == 1

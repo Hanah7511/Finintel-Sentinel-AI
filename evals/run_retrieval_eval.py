@@ -122,7 +122,7 @@ def _real_search() -> Search:
     store, embedder = LawStore(INDEX_DIR), Embedder()  # loaded once, not once per question
     if store.model_name() != embedder.model_name:
         raise RuntimeError("The index was built with another model: run python -m src.rag.build_index")
-    return lambda question, k, jurisdiction: store.search(embedder.embed([question])[0], k, jurisdiction)
+    return lambda question, k, jurisdiction: store.search(question, embedder.embed([question])[0], k, jurisdiction)
 
 
 def main() -> int:
