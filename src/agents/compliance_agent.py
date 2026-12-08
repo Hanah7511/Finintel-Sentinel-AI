@@ -23,6 +23,7 @@ from langgraph.graph import END, START, StateGraph
 
 from src.agents.handoff import HANDED_TO_ANALYST, hand_off
 from src.finguard_client import FinGuardRefused, FinGuardSession
+from src.run_trace import RunTrace, timed_node
 
 AGENT = "compliance_agent"
 
@@ -68,7 +69,7 @@ def _default_law_search() -> LawSearch:
     return LawSearchCache().search
 
 
-def build_graph(finguard: FinGuardSession, law_search: Optional[LawSearch] = None):
+def build_graph(finguard: FinGuardSession, law_search: Optional[LawSearch] = None, trace: Optional[RunTrace] = None):
     """The agent's steps as a LangGraph graph. Tests pass a fake FinGuard and a fake law search."""
     search = law_search or _default_law_search()
 
@@ -130,9 +131,8 @@ def build_graph(finguard: FinGuardSession, law_search: Optional[LawSearch] = Non
         return lambda state: END if state.get("outcome") else after
 
     graph = StateGraph(ComplianceState)
-    graph.add_node("screen_parties", screen_parties)
-    graph.add_node("ask_permission", ask_permission)
-    graph.add_node("search_law", search_law)
+    for name, fn in [("screen_parties", screen_parties), ("ask_permission", ask_permission), ("search_law", search_law)]:
+        graph.add_node(name, timed_node(trace, AGENT, name, fn))
     graph.add_edge(START, "screen_parties")
     graph.add_conditional_edges("screen_parties", next_step("ask_permission"), ["ask_permission", END])
     graph.add_conditional_edges("ask_permission", next_step("search_law"), ["search_law", END])
@@ -141,10 +141,10 @@ def build_graph(finguard: FinGuardSession, law_search: Optional[LawSearch] = Non
 
 
 async def check_compliance(alert: dict[str, Any], party_tokens: list[str], finguard: FinGuardSession,
-                           law_search: Optional[LawSearch] = None) -> ComplianceState:
+                           law_search: Optional[LawSearch] = None, trace: Optional[RunTrace] = None) -> ComplianceState:
     """Run the agent on one alert. If it cannot finish, the alert is handed to an analyst."""
     try:
-        return await build_graph(finguard, law_search).ainvoke(
+        return await build_graph(finguard, law_search, trace).ainvoke(
             {"alert": alert, "party_tokens": party_tokens, "steps": []}
         )
     except FinGuardRefused as exc:

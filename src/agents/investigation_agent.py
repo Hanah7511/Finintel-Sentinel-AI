@@ -32,6 +32,7 @@ from langgraph.graph import END, START, StateGraph
 
 from src.agents.handoff import HANDED_TO_ANALYST, hand_off
 from src.finguard_client import FinGuardRefused, FinGuardSession, open_finguard
+from src.run_trace import RunTrace, timed_node
 from src.tools.money_trail import money_trail
 from src.tools.transaction_lookup import transaction_lookup
 
@@ -60,7 +61,7 @@ class InvestigationState(TypedDict, total=False):
 
 
 def build_graph(finguard: FinGuardSession, lookup: Callable[[str], str] = transaction_lookup,
-                trail: Callable[[str], str] = money_trail):
+                trail: Callable[[str], str] = money_trail, trace: Optional[RunTrace] = None):
     """The agent's steps as a LangGraph graph. Tests pass a fake FinGuard, lookup and trail."""
 
     async def assess_risk(state: InvestigationState) -> dict[str, Any]:
@@ -142,11 +143,10 @@ def build_graph(finguard: FinGuardSession, lookup: Callable[[str], str] = transa
         return lambda state: END if state.get("outcome") else after
 
     graph = StateGraph(InvestigationState)
-    graph.add_node("assess_risk", assess_risk)
-    graph.add_node("ask_permission", ask_permission)
-    graph.add_node("look_up_and_mask", look_up_and_mask)
-    graph.add_node("ask_trail_permission", ask_trail_permission)
-    graph.add_node("trace_and_mask", trace_and_mask)
+    for name, fn in [("assess_risk", assess_risk), ("ask_permission", ask_permission),
+                     ("look_up_and_mask", look_up_and_mask), ("ask_trail_permission", ask_trail_permission),
+                     ("trace_and_mask", trace_and_mask)]:
+        graph.add_node(name, timed_node(trace, AGENT, name, fn))
     graph.add_edge(START, "assess_risk")
     graph.add_conditional_edges("assess_risk", next_step("ask_permission"), ["ask_permission", END])
     graph.add_conditional_edges("ask_permission", next_step("look_up_and_mask"), ["look_up_and_mask", END])
@@ -158,10 +158,10 @@ def build_graph(finguard: FinGuardSession, lookup: Callable[[str], str] = transa
 
 async def investigate(alert: dict[str, Any], finguard: FinGuardSession,
                       lookup: Callable[[str], str] = transaction_lookup,
-                      trail: Callable[[str], str] = money_trail) -> InvestigationState:
+                      trail: Callable[[str], str] = money_trail, trace: Optional[RunTrace] = None) -> InvestigationState:
     """Run the agent on one alert. If it cannot finish, the alert is handed to an analyst."""
     try:
-        return await build_graph(finguard, lookup, trail).ainvoke({"alert": alert, "steps": []})
+        return await build_graph(finguard, lookup, trail, trace).ainvoke({"alert": alert, "steps": []})
     except FinGuardRefused as exc:
         return {"alert": alert, **hand_off(f"FinGuard refused the agent: {exc}"), "steps": []}
 

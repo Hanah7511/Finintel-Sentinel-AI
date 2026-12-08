@@ -14,14 +14,17 @@ Run from the repo root:  python -m src.finguard_client     (checks that both sid
 from __future__ import annotations
 
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Optional
 
 import anyio
 from dotenv import load_dotenv
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
+
+from src.run_trace import RunTrace
 
 # FinGuard tools that ask who is calling. The others (scan_documents, get_policy_info) do not.
 SIGNED_TOOLS = frozenset({
@@ -77,7 +80,7 @@ async def open_finguard() -> AsyncIterator[Client]:
 class FinGuardSession:
     """One agent's line to FinGuard. Holds the agent's key; never shows it."""
 
-    def __init__(self, client: Client, agent_name: str) -> None:
+    def __init__(self, client: Client, agent_name: str, trace: Optional[RunTrace] = None) -> None:
         variable = KEY_VARIABLES.get(agent_name)
         if variable is None:
             raise FinGuardError(f"unknown agent {agent_name!r}")
@@ -88,6 +91,7 @@ class FinGuardSession:
         self._client = client
         self._key = key
         self.agent_name = agent_name
+        self._trace = trace  # optional: times each call inside the agent step that made it
 
     def __repr__(self) -> str:
         return f"FinGuardSession(agent_name={self.agent_name!r})"  # the key stays out of logs
@@ -96,7 +100,10 @@ class FinGuardSession:
         """Call one FinGuard tool and return its answer. A refusal raises FinGuardRefused."""
         if tool in SIGNED_TOOLS:
             arguments = {**arguments, "agent_name": self.agent_name, "agent_key": self._key}
+        started = time.perf_counter()
         result = await self._client.call_tool(tool, arguments, read_timeout_seconds=CALL_TIMEOUT_SECONDS)
+        if self._trace is not None:
+            self._trace.finguard_call((time.perf_counter() - started) * 1000)
         if result.is_error:
             reason = result.content[0].text if result.content else "no reason given"
             raise FinGuardRefused(f"{tool}: {reason}")
